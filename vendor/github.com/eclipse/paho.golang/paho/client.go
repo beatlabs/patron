@@ -79,9 +79,19 @@ type (
 		// created via the AddOnPublishReceived function (Client holds a copy of the slice; OnPublishReceived will not change).
 		// When a `PUBLISH` is received, the callbacks will be called in order. If a callback processes the message,
 		// then it should return true. This boolean, and any errors, will be passed to subsequent handlers.
+		// Topic aliases are resolved before session processing and before any callbacks run.
+		// Set Connect.Properties.TopicAliasMaximum to allow the server to use inbound aliases.
 		OnPublishReceived []func(PublishReceived) (bool, error)
 
+		// PacketTimeout defaults to 10 seconds when zero. It limits waiting for the connection handshake,
+		// SUBACK, UNSUBACK, and QoS 1/2 publish acknowledgments. A shorter caller context deadline takes precedence.
+		// For QoS 1/2 publishes, the budget starts before session admission and includes waiting for send quota;
+		// async publishing skips the acknowledgment wait. SUBACK/UNSUBACK timers start after the packet is written.
+		// These context timeouts do not interrupt blocked network writes.
+		// PacketTimeout does not apply to QoS 0 publishes, explicit Authenticate calls, or keepalive checks.
+		// Note: Issue #356 raised to discuss changes to this.
 		PacketTimeout time.Duration
+
 		// OnServerDisconnect is called only when a packets.DISCONNECT is received from server
 		OnServerDisconnect func(*Disconnect)
 		// OnClientError is for example called on net.Error. Note that this may be called multiple times and may be
@@ -315,7 +325,10 @@ func (c *Client) Connect(ctx context.Context, cp *Connect) (*Connack, error) {
 			reason = ca.Properties.ReasonString
 		}
 		cleanup()
-		return ca, fmt.Errorf("failed to connect to server: %s", reason)
+		if reason != "" {
+			return ca, fmt.Errorf("failed to connect to server (reason code: 0x%02X): %s", ca.ReasonCode, reason)
+		}
+		return ca, fmt.Errorf("failed to connect to server (reason code: 0x%02X)", ca.ReasonCode)
 	}
 
 	if err := c.config.Session.ConAckReceived(c.config.Conn, ccp, caPacket); err != nil {
@@ -352,18 +365,26 @@ func (c *Client) Connect(ctx context.Context, cp *Connect) (*Connack, error) {
 		c.serverProps.SharedSubAvailable = ca.Properties.SharedSubAvailable
 	}
 
+	// Count every worker in before starting any of them: once incoming (or the ping handler) is running, the
+	// connection may drop and shutdown may already be waiting on c.workers, and a WaitGroup must not be
+	// incremented from zero concurrently with Wait.
+	workers := 3
+	if c.config.EnableManualAcknowledgment {
+		c.acksTracker.reset()
+		workers++
+	}
+	c.workers.Add(workers)
+
 	c.debug.Println("received CONNACK, starting PingHandler")
-	c.workers.Add(1)
 	go func() {
 		defer c.workers.Done()
 		defer c.debug.Println("returning from ping handler worker")
 		if err := c.config.PingHandler.Run(clientCtx, c.config.Conn, keepalive); err != nil {
-			go c.error(fmt.Errorf("ping handler error: %w", err))
+			c.reportError(fmt.Errorf("ping handler error: %w", err))
 		}
 	}()
 
 	c.debug.Println("starting publish packets loop")
-	c.workers.Add(1)
 	go func() {
 		defer c.workers.Done()
 		defer c.debug.Println("returning from publish packets loop worker")
@@ -373,7 +394,6 @@ func (c *Client) Connect(ctx context.Context, cp *Connect) (*Connack, error) {
 	}()
 
 	c.debug.Println("starting incoming")
-	c.workers.Add(1)
 	go func() {
 		defer c.workers.Done()
 		defer c.debug.Println("returning from incoming worker")
@@ -383,13 +403,11 @@ func (c *Client) Connect(ctx context.Context, cp *Connect) (*Connack, error) {
 	if c.config.EnableManualAcknowledgment {
 		c.debug.Println("starting acking routine")
 
-		c.acksTracker.reset()
 		sendAcksInterval := defaultSendAckInterval
 		if c.config.SendAcksInterval > 0 {
 			sendAcksInterval = c.config.SendAcksInterval
 		}
 
-		c.workers.Add(1)
 		go func() {
 			defer c.workers.Done()
 			defer c.debug.Println("returning from ack tracker routine")
@@ -433,7 +451,12 @@ func (c *Client) Ack(pb *Publish) error {
 
 // ack acknowledges a message (note: called by acksTracker to ensure these are sent in order)
 func (c *Client) ack(pb *packets.Publish) {
-	c.config.Session.Ack(pb)
+	if pb.QoS == 0 {
+		return
+	}
+	if err := c.config.Session.Ack(pb); err != nil {
+		c.reportError(fmt.Errorf("session failed acknowledging publish %d: %w", pb.PacketID, err))
+	}
 }
 
 // routePublishPackets listens on c.publishPackets and passes received messages to the handlers
@@ -484,6 +507,8 @@ func (c *Client) incoming(ctx context.Context) {
 	defer c.debug.Println("client stopping, incoming stopping")
 	defer close(c.publishPackets)
 
+	// Aliases belong to this network connection and are only accessed by incoming.
+	aliases := make(inboundTopicAliases)
 	for {
 		select {
 		case <-ctx.Done():
@@ -491,14 +516,14 @@ func (c *Client) incoming(ctx context.Context) {
 		default:
 			recv, err := packets.ReadPacket(c.config.Conn)
 			if err != nil {
-				go c.error(err)
+				c.reportError(err)
 				return
 			}
 			c.config.PingHandler.PacketReceived()
 			switch recv.Type {
 			case packets.CONNACK:
 				c.debug.Println("received CONNACK (unexpected)")
-				go c.error(fmt.Errorf("received unexpected CONNACK"))
+				c.reportError(fmt.Errorf("received unexpected CONNACK"))
 				return
 			case packets.AUTH:
 				c.debug.Println("received AUTH")
@@ -519,7 +544,7 @@ func (c *Client) incoming(ctx context.Context) {
 				case packets.AuthContinueAuthentication:
 					if c.config.AuthHandler != nil {
 						if _, err := c.config.AuthHandler.Authenticate(AuthFromPacketAuth(ap)).Packet().WriteTo(c.config.Conn); err != nil {
-							go c.error(err)
+							c.reportError(err)
 							return
 						}
 						c.config.PingHandler.PacketSent()
@@ -527,8 +552,26 @@ func (c *Client) incoming(ctx context.Context) {
 				}
 			case packets.PUBLISH:
 				pb := recv.Content.(*packets.Publish)
+				// Even a QoS 2 retransmission suppressed by the session may establish
+				// an alias. Resolve now, before filtering or acknowledging the packet.
+				if err := aliases.resolve(pb, c.clientProps.TopicAliasMaximum); err != nil {
+					// Disconnect waits for incoming to finish, so let it run separately.
+					go func() {
+						// PacketTimeout seems the most appropriate timeout for disconnect.
+						ctx, cancel := context.WithTimeout(ctx, c.config.PacketTimeout)
+						defer cancel()
+						var reportedErr error = err
+						if sendErr := c.disconnect(ctx, err.Disconnect()); sendErr != nil {
+							reportedErr = errors.Join(err, fmt.Errorf("sending topic alias disconnect: %w", sendErr))
+						}
+						c.config.OnClientError(reportedErr)
+					}()
+					return
+				}
 				if pb.QoS > 0 { // QOS1 or 2 need to be recorded in session state
-					c.config.Session.PacketReceived(recv, c.publishPackets)
+					if c.handleSessionPacketError(ctx, recv.Type, c.config.Session.PacketReceived(recv, c.publishPackets)) {
+						return
+					}
 				} else {
 					c.debug.Printf("received QoS%d PUBLISH", pb.QoS)
 					select {
@@ -538,7 +581,9 @@ func (c *Client) incoming(ctx context.Context) {
 					}
 				}
 			case packets.PUBACK, packets.PUBCOMP, packets.SUBACK, packets.UNSUBACK, packets.PUBREC, packets.PUBREL:
-				c.config.Session.PacketReceived(recv, c.publishPackets)
+				if c.handleSessionPacketError(ctx, recv.Type, c.config.Session.PacketReceived(recv, c.publishPackets)) {
+					return
+				}
 			case packets.DISCONNECT:
 				pd := recv.Content.(*packets.Disconnect)
 				c.debug.Println("received DISCONNECT")
@@ -550,14 +595,24 @@ func (c *Client) incoming(ctx context.Context) {
 					}
 				}
 				c.authResponseMu.Unlock()
-				c.config.Session.ConnectionLost(pd) // this may impact the session state
-				go func() {
-					if c.config.OnServerDisconnect != nil {
-						go c.serverDisconnect(DisconnectFromPacketDisconnect(pd))
-					} else {
-						go c.error(fmt.Errorf("server initiated disconnect"))
-					}
-				}()
+				if err := c.config.Session.ConnectionLost(pd); err != nil { // this may impact the session state
+					sessionErr := fmt.Errorf("session failed handling connection loss: %w", err)
+					disconnect := DisconnectFromPacketDisconnect(pd)
+					go func() {
+						c.close()
+						if c.config.OnServerDisconnect != nil {
+							go c.config.OnServerDisconnect(disconnect)
+						}
+						go c.config.OnClientError(sessionErr)
+					}()
+					return
+				}
+				if c.config.OnServerDisconnect != nil {
+					c.debug.Println("calling OnServerDisconnect")
+					go c.serverDisconnect(DisconnectFromPacketDisconnect(pd))
+				} else {
+					c.reportError(fmt.Errorf("server initiated disconnect"))
+				}
 				return
 			case packets.PINGRESP:
 				c.debug.Println("received PINGRESP")
@@ -565,6 +620,28 @@ func (c *Client) incoming(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// handleSessionPacketError reports errors raised while processing an incoming session packet. ErrNoConnection is an
+// expected shutdown race when the packet was read before cancellation but handled after session teardown.
+func (c *Client) handleSessionPacketError(ctx context.Context, packetType byte, err error) bool {
+	if err == nil {
+		return false
+	}
+	wrapped := fmt.Errorf("session failed handling packet type %d: %w", packetType, err)
+	if ctx.Err() != nil && errors.Is(err, session.ErrNoConnection) {
+		c.debug.Println("ignoring session packet error during shutdown:", wrapped)
+		return true
+	}
+	c.reportError(wrapped)
+	return true
+}
+
+// reportError records the error then starts shutdown asynchronously.
+// This sequence is used to avoid races in tests
+func (c *Client) reportError(e error) {
+	c.debug.Println("error called:", e)
+	go c.error(e)
 }
 
 // close terminates the connection and waits for a clean shutdown
@@ -582,7 +659,9 @@ func (c *Client) shutdown(done chan<- struct{}) {
 	c.debug.Println("conn closed")
 	c.acksTracker.reset()
 	c.debug.Println("acks tracker reset")
-	c.config.Session.ConnectionLost(nil)
+	if err := c.config.Session.ConnectionLost(nil); err != nil {
+		c.errors.Println("error updating session after connection loss", err)
+	}
 	if c.config.autoCloseSession {
 		if err := c.config.Session.Close(); err != nil {
 			c.errors.Println("error closing session", err)
@@ -599,14 +678,12 @@ func (c *Client) shutdown(done chan<- struct{}) {
 // which results in the other client goroutines terminating.
 // It also closes the client network connection.
 func (c *Client) error(e error) {
-	c.debug.Println("error called:", e)
 	c.close()
 	go c.config.OnClientError(e)
 }
 
 func (c *Client) serverDisconnect(d *Disconnect) {
 	c.close()
-	c.debug.Println("calling OnServerDisconnect")
 	go c.config.OnServerDisconnect(d)
 }
 
@@ -684,16 +761,18 @@ func (c *Client) Subscribe(ctx context.Context, s *Subscribe) (*Suback, error) {
 
 	c.debug.Printf("subscribing to %+v", s.Subscriptions)
 
-	ret := make(chan packets.ControlPacket, 1)
 	sp := s.Packet()
-	if err := c.config.Session.AddToSession(ctx, sp, ret); err != nil {
+	ret, err := c.config.Session.AddToSession(ctx, sp)
+	if err != nil {
 		return nil, err
 	}
 
-	// From this point on the message is in store, and ret will receive something regardless of whether we succeed in
-	// writing the packet to the connection or not.
+	// The session owns the identifier until acknowledgement, local rejection, or disconnection.
 	if _, err := sp.WriteTo(c.config.Conn); err != nil {
-		// The packet will remain in the session state until `Session` is notified of the disconnection.
+		if errors.Is(err, packets.ErrEncoding) {
+			c.config.Session.PacketNotSent(sp.PacketID, ret)
+		}
+		// A transport failure may have sent data, so its identifier remains reserved.
 		return nil, err
 	}
 	c.config.PingHandler.PacketSent()
@@ -749,16 +828,18 @@ func (c *Client) Subscribe(ctx context.Context, s *Subscribe) (*Suback, error) {
 // is returned from the function, along with any errors.
 func (c *Client) Unsubscribe(ctx context.Context, u *Unsubscribe) (*Unsuback, error) {
 	c.debug.Printf("unsubscribing from %+v", u.Topics)
-	ret := make(chan packets.ControlPacket, 1)
 	up := u.Packet()
-	if err := c.config.Session.AddToSession(ctx, up, ret); err != nil {
+	ret, err := c.config.Session.AddToSession(ctx, up)
+	if err != nil {
 		return nil, err
 	}
 
-	// From this point on the message is in store, and ret will receive something regardless of whether we succeed in
-	// writing the packet to the connection or not
+	// The session owns the identifier until acknowledgement, local rejection, or disconnection.
 	if _, err := up.WriteTo(c.config.Conn); err != nil {
-		// The packet will remain in the session state until `Session` is notified of the disconnection.
+		if errors.Is(err, packets.ErrEncoding) {
+			c.config.Session.PacketNotSent(up.PacketID, ret)
+		}
+		// A transport failure may have sent data, so its identifier remains reserved.
 		return nil, err
 	}
 	c.config.PingHandler.PacketSent()
@@ -811,6 +892,9 @@ func (c *Client) Unsubscribe(ctx context.Context, u *Unsubscribe) (*Unsuback, er
 // Publish is used to send a publication to the MQTT server.
 // It is passed a pre-prepared Publish packet and blocks waiting for the appropriate response, or for the timeout to fire.
 // A PublishResponse is returned, which is relevant for QOS1+. For QOS0, a default success response is returned.
+// If the server rejects the PUBLISH with a PUBACK or PUBREC reason code >= 0x80, both the response and an error are returned.
+// A PUBCOMP reason code of 0x92 (Packet Identifier not found) is returned in the response without an error, as it can
+// occur during recovery of a completed QoS2 exchange. It does not necessarily mean that the publication failed.
 // Note that a message may still be delivered even if Publish times out (once the message is part of the session state,
 // it may even be delivered following an application restart).
 // Warning: Publish may outlive the connection when QOS1+ (managed in `session_state`)
@@ -834,6 +918,8 @@ type PublishOptions struct {
 // PublishWithOptions is used to send a publication to the MQTT server (with options to customise its behaviour)
 // It is passed a pre-prepared Publish packet and, by default, blocks waiting for the appropriate response, or for the
 // timeout to fire. A PublishResponse is returned, which is relevant for QOS1+. For QOS0, a default success response is returned.
+// In blocking mode, responses and errors are returned as described by Publish. PublishMethod_AsyncSend returns before
+// the acknowledgement is received and does not report server rejections.
 // Note that a message may still be delivered even if Publish times out (once the message is part of the session state,
 // it may even be delivered following an application restart).
 // Warning: Publish may outlive the connection when QOS1+ (managed in `session_state`)
@@ -865,7 +951,7 @@ func (c *Client) PublishWithOptions(ctx context.Context, p *Publish, o PublishOp
 	case 0:
 		c.debug.Println("sending QoS0 message")
 		if _, err := pb.WriteTo(c.config.Conn); err != nil {
-			go c.error(err)
+			c.reportError(err)
 			return nil, err
 		}
 		c.config.PingHandler.PacketSent()
@@ -882,8 +968,8 @@ func (c *Client) publishQoS12(ctx context.Context, pb *packets.Publish, o Publis
 	pubCtx, cf := context.WithTimeout(ctx, c.config.PacketTimeout)
 	defer cf()
 
-	ret := make(chan packets.ControlPacket, 1)
-	if err := c.config.Session.AddToSession(pubCtx, pb, ret); err != nil {
+	ret, err := c.config.Session.AddToSession(pubCtx, pb)
+	if err != nil {
 		return nil, err
 	}
 
@@ -929,12 +1015,20 @@ func (c *Client) publishQoS12(ctx context.Context, pb *packets.Publish, o Publis
 	case 2:
 		switch resp.Type {
 		case packets.PUBCOMP:
+			// MQTT 5.0 section 3.7.2.1 states that the valid Reason Codes are 0x00 or 0x92. 0x92 "is not an error
+			// during recovery" so we don't treat it as an error here. We do preserve the Reason Code so callers can
+			// diagnose a possible session state mismatch.
 			pr := PublishResponseFromPubcomp(resp.Content.(*packets.Pubcomp))
 			return pr, nil
 		case packets.PUBREC:
-			c.debug.Printf("received PUBREC for %s (must have errored)", pb.PacketID)
-			pr := PublishResponseFromPubrec(resp.Content.(*packets.Pubrec))
-			return pr, nil
+			// The SessionManager contract only permits a rejection PUBREC as the final response.
+			pubrec := resp.Content.(*packets.Pubrec)
+			pr := PublishResponseFromPubrec(pubrec)
+			c.debug.Printf("received final PUBREC for %d (reason code: 0x%02X)", pb.PacketID, pr.ReasonCode)
+			return pr, fmt.Errorf(
+				"QoS 2 publish ended at PUBREC (reason code: 0x%02X): %s",
+				pubrec.ReasonCode, pubrec.Reason(),
+			)
 		default:
 			return nil, fmt.Errorf("received %d instead of PUBCOMP", resp.Type)
 		}
@@ -978,13 +1072,24 @@ func (c *Client) expectConnack(packet chan<- *packets.Connack, errs chan<- error
 
 }
 
-// Disconnect is used to send a Disconnect packet to the MQTT server
-// Whether or not the attempt to send the Disconnect packet fails
-// (and if it does this function returns any error) the network connection
-// is closed.
+// Disconnect closes the connection after attempting to send a DISCONNECT packet.
+// It waits for the client to shut down before returning any write error.
 func (c *Client) Disconnect(d *Disconnect) error {
+	return c.disconnect(context.Background(), d)
+}
+
+// disconnect closes the connection after attempting to send a DISCONNECT packet.
+// If ctx is canceled, the connection will be closed (aborting the write).
+// Always awaits client shutdown before returning.
+func (c *Client) disconnect(ctx context.Context, d *Disconnect) error {
 	c.debug.Println("disconnecting", d)
+
+	// Ensure the client will close if the write blocks
+	stop := context.AfterFunc(ctx, c.cancelFunc)
 	_, err := d.Packet().WriteTo(c.config.Conn)
+	if !stop() {
+		err = errors.Join(ctx.Err(), err)
+	}
 
 	c.close()
 

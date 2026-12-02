@@ -181,8 +181,8 @@ github.com/cenkalti/backoff/v5
 # github.com/cespare/xxhash/v2 v2.3.0
 ## explicit; go 1.11
 github.com/cespare/xxhash/v2
-# github.com/eclipse/paho.golang v0.23.0
-## explicit; go 1.24.0
+# github.com/eclipse/paho.golang v0.24.0
+## explicit; go 1.26.0
 github.com/eclipse/paho.golang/autopaho
 github.com/eclipse/paho.golang/autopaho/queue
 github.com/eclipse/paho.golang/autopaho/queue/memory

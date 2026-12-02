@@ -77,6 +77,8 @@ type CircuitBreaker struct {
 	executions uint
 	failures   uint
 	retries    uint
+	inFlight   uint
+	generation uint64
 	nextRetry  int64
 }
 
@@ -122,14 +124,69 @@ func (cb *CircuitBreaker) isClosed() bool {
 	return cb.status == closed
 }
 
+func (cb *CircuitBreaker) allow() (bool, bool, uint64) {
+	cb.RLock()
+	if cb.status == closed {
+		cb.RUnlock()
+		return true, false, 0
+	}
+	if cb.nextRetry > time.Now().UnixNano() {
+		cb.RUnlock()
+		return false, false, 0
+	}
+	cb.RUnlock()
+
+	cb.Lock()
+	defer cb.Unlock()
+	if cb.status == closed {
+		return true, false, 0
+	}
+	if cb.nextRetry > time.Now().UnixNano() {
+		return false, false, 0
+	}
+	if cb.executions+cb.inFlight >= cb.set.MaxRetryExecutionThreshold {
+		return false, false, 0
+	}
+	cb.inFlight++
+	return true, true, cb.generation
+}
+
+func (cb *CircuitBreaker) releaseHalfOpen(gen uint64) {
+	cb.Lock()
+	defer cb.Unlock()
+	if cb.generation == gen && cb.inFlight > 0 {
+		cb.inFlight--
+	}
+}
+
 // Execute the provided action.
 func (cb *CircuitBreaker) Execute(ctx context.Context, act Action) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if cb.isOpen() {
+	allowed, halfOpen, gen := cb.allow()
+	if !allowed {
 		breakerCounterInc(ctx, cb.name, opened)
 		return nil, errOpen
+	}
+
+	if halfOpen {
+		completed := false
+		defer func() {
+			if !completed {
+				cb.releaseHalfOpen(gen)
+			}
+		}()
+
+		resp, err := act()
+		completed = true
+		if err != nil {
+			cb.incFailureHalfOpen(ctx, gen)
+			return nil, err
+		}
+		cb.incSuccessHalfOpen(ctx, gen)
+
+		return resp, err
 	}
 
 	resp, err := act()
@@ -145,6 +202,22 @@ func (cb *CircuitBreaker) Execute(ctx context.Context, act Action) (any, error) 
 func (cb *CircuitBreaker) incFailure(ctx context.Context) {
 	cb.Lock()
 	defer cb.Unlock()
+	cb.incFailureLocked(ctx)
+}
+
+func (cb *CircuitBreaker) incFailureHalfOpen(ctx context.Context, gen uint64) {
+	cb.Lock()
+	defer cb.Unlock()
+	if cb.generation != gen {
+		return
+	}
+	if cb.inFlight > 0 {
+		cb.inFlight--
+	}
+	cb.incFailureLocked(ctx)
+}
+
+func (cb *CircuitBreaker) incFailureLocked(ctx context.Context) {
 	now := time.Now().UnixNano()
 
 	// allow only closed and half open to transition to open
@@ -152,25 +225,41 @@ func (cb *CircuitBreaker) incFailure(ctx context.Context) {
 		return
 	}
 
-	cb.failures++
-
-	if cb.status == closed && cb.failures >= cb.set.FailureThreshold {
-		cb.transitionToOpen(ctx)
+	if cb.status == closed {
+		cb.failures++
+		if cb.failures >= cb.set.FailureThreshold {
+			cb.transitionToOpen(ctx)
+		}
 		return
 	}
 
+	cb.failures++
 	cb.executions++
 
-	if cb.executions < cb.set.MaxRetryExecutionThreshold {
-		return
+	if cb.executions >= cb.set.MaxRetryExecutionThreshold {
+		cb.transitionToOpen(ctx)
 	}
-
-	cb.transitionToOpen(ctx)
 }
 
 func (cb *CircuitBreaker) incSuccess(ctx context.Context) {
 	cb.Lock()
 	defer cb.Unlock()
+	cb.incSuccessLocked(ctx)
+}
+
+func (cb *CircuitBreaker) incSuccessHalfOpen(ctx context.Context, gen uint64) {
+	cb.Lock()
+	defer cb.Unlock()
+	if cb.generation != gen {
+		return
+	}
+	if cb.inFlight > 0 {
+		cb.inFlight--
+	}
+	cb.incSuccessLocked(ctx)
+}
+
+func (cb *CircuitBreaker) incSuccessLocked(ctx context.Context) {
 	now := time.Now().UnixNano()
 
 	// allow only half open in order to transition to closed
@@ -181,10 +270,14 @@ func (cb *CircuitBreaker) incSuccess(ctx context.Context) {
 	cb.retries++
 	cb.executions++
 
-	if cb.retries < cb.set.RetrySuccessThreshold {
+	if cb.retries >= cb.set.RetrySuccessThreshold {
+		cb.transitionToClose(ctx)
 		return
 	}
-	cb.transitionToClose(ctx)
+
+	if cb.executions >= cb.set.MaxRetryExecutionThreshold {
+		cb.transitionToOpen(ctx)
+	}
 }
 
 func (cb *CircuitBreaker) transitionToOpen(ctx context.Context) {
@@ -192,6 +285,8 @@ func (cb *CircuitBreaker) transitionToOpen(ctx context.Context) {
 	cb.failures = 0
 	cb.executions = 0
 	cb.retries = 0
+	cb.inFlight = 0
+	cb.generation++
 	cb.nextRetry = time.Now().Add(cb.set.RetryTimeout).UnixNano()
 	breakerCounterInc(ctx, cb.name, cb.status)
 }
@@ -201,6 +296,8 @@ func (cb *CircuitBreaker) transitionToClose(ctx context.Context) {
 	cb.failures = 0
 	cb.executions = 0
 	cb.retries = 0
+	cb.inFlight = 0
+	cb.generation++
 	cb.nextRetry = tsFuture
 	breakerCounterInc(ctx, cb.name, cb.status)
 }

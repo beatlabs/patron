@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
-	"net/url"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -26,24 +25,34 @@ import (
 )
 
 const (
-	gzipHeader       = "gzip"
-	deflateHeader    = "deflate"
-	identityHeader   = "identity"
-	anythingHeader   = "*"
-	appVersionHeader = "X-App-Version"
-	appNameHeader    = "X-App-Name"
+	gzipHeader              = "gzip"
+	deflateHeader           = "deflate"
+	identityHeader          = "identity"
+	anythingHeader          = "*"
+	appVersionHeader        = "X-App-Version"
+	appNameHeader           = "X-App-Name"
+	varyHeader              = "Vary"
+	maxResponsePayloadBytes = 64 * 1024 // 64 KB cap for error payload logging
 )
 
 type responseWriter struct {
 	status              int
 	statusHeaderWritten bool
 	capturePayload      bool
+	shouldCapture       func(int) bool
+	maxPayloadBytes     int
 	responsePayload     bytes.Buffer
 	writer              http.ResponseWriter
 }
 
-func newResponseWriter(w http.ResponseWriter, capturePayload bool) *responseWriter {
-	return &responseWriter{status: -1, statusHeaderWritten: false, writer: w, capturePayload: capturePayload}
+func newResponseWriter(w http.ResponseWriter, capturePayload bool, shouldCapture func(int) bool) *responseWriter {
+	return &responseWriter{
+		status:          -1,
+		writer:          w,
+		capturePayload:  capturePayload,
+		shouldCapture:   shouldCapture,
+		maxPayloadBytes: maxResponsePayloadBytes,
+	}
 }
 
 // Status returns the http response status.
@@ -68,11 +77,26 @@ func (w *responseWriter) Write(d []byte) (int, error) {
 		return value, err
 	}
 
-	if w.capturePayload {
-		w.responsePayload.Write(d)
+	if w.capturePayload && (w.shouldCapture == nil || w.shouldCapture(w.status)) {
+		w.writePayload(d[:value])
 	}
 
 	return value, err
+}
+
+func (w *responseWriter) writePayload(d []byte) {
+	if w.maxPayloadBytes <= 0 {
+		w.responsePayload.Write(d)
+		return
+	}
+	remaining := w.maxPayloadBytes - w.responsePayload.Len()
+	if remaining <= 0 {
+		return
+	}
+	if len(d) > remaining {
+		d = d[:remaining]
+	}
+	w.responsePayload.Write(d)
 }
 
 // WriteHeader writes the internal Header and saves the status for retrieval.
@@ -154,11 +178,13 @@ func NewLoggingTracing(path string, statusCodeLogger StatusCodeLoggerHandler) (F
 	}
 
 	return func(next http.Handler) http.Handler {
+		otelHandler := otelhttp.NewMiddleware(path)(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			corID := getOrSetCorrelationID(r.Header)
-			lw := newResponseWriter(w, true)
+			capture := statusCodeLogger.hasCodes() && log.Enabled(slog.LevelError)
+			lw := newResponseWriter(w, capture, statusCodeLogger.shouldLog)
 
-			otelhttp.NewMiddleware(path)(next).ServeHTTP(lw, r)
+			otelHandler.ServeHTTP(lw, r)
 			logRequestResponse(corID, lw, r)
 			if log.Enabled(slog.LevelError) && statusCodeLogger.shouldLog(lw.status) {
 				log.FromContext(r.Context()).Error("failed route execution", slog.String("path", path),
@@ -230,6 +256,7 @@ func ignore(ignoreRoutes []string, url string) bool {
 }
 
 func parseAcceptEncoding(header string) (string, error) {
+	header = strings.TrimSpace(header)
 	if header == "" {
 		return identityHeader, nil
 	}
@@ -239,26 +266,48 @@ func parseAcceptEncoding(header string) (string, error) {
 	}
 
 	weighted := make(map[float64]string)
+	identityExcluded := false
+	wildcardExcluded := false
 
 	algorithms := strings.Split(header, ",")
 	for _, a := range algorithms {
 		algAndWeight := strings.Split(a, ";")
-		algorithm := strings.TrimSpace(algAndWeight[0])
+		algorithm := strings.ToLower(strings.TrimSpace(algAndWeight[0]))
+		if algorithm == "" {
+			continue
+		}
+
+		weight := 1.0
+		if len(algAndWeight) >= 2 {
+			weight = parseWeight(strings.TrimSpace(algAndWeight[1]))
+		}
+
+		if weight == 0 {
+			switch algorithm {
+			case identityHeader:
+				identityExcluded = true
+			case anythingHeader:
+				wildcardExcluded = true
+			}
+			continue
+		}
 
 		if notSupportedCompression(algorithm) {
 			continue
 		}
 
-		if len(algAndWeight) != 2 {
-			addWithWeight(weighted, 1.0, algorithm)
-			continue
-		}
-
-		weight := parseWeight(algAndWeight[1])
 		addWithWeight(weighted, weight, algorithm)
 	}
 
-	return selectByWeight(weighted)
+	if len(weighted) > 0 {
+		return selectByWeight(weighted)
+	}
+
+	if identityExcluded || wildcardExcluded {
+		return "", errors.New("no valid compression encoding accepted by client")
+	}
+
+	return identityHeader, nil
 }
 
 func addWithWeight(mapWeighted map[float64]string, weight float64, algorithm string) {
@@ -281,7 +330,7 @@ func parseWeight(qStr string) float64 {
 		return 1.0
 	}
 
-	parsedWeight, err := strconv.ParseFloat(qAndWeight[1], 32)
+	parsedWeight, err := strconv.ParseFloat(strings.TrimSpace(qAndWeight[1]), 64)
 	if err != nil {
 		return 1.0
 	}
@@ -311,7 +360,7 @@ func NewCompression(deflateLevel int, ignoreRoutes ...string) (Func, error) {
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if ignore(ignoreRoutes, r.URL.String()) {
+			if r.Method == http.MethodHead || ignore(ignoreRoutes, r.URL.String()) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -325,7 +374,11 @@ func NewCompression(deflateLevel int, ignoreRoutes ...string) (Func, error) {
 				return
 			}
 
-			dw := &dynamicCompressionResponseWriter{w, selectedEncoding, nil, 0, deflateLevel}
+			dw := &dynamicCompressionResponseWriter{
+				ResponseWriter: w,
+				Encoding:       selectedEncoding,
+				deflateLevel:   deflateLevel,
+			}
 
 			defer func(c io.Closer) {
 				err := c.Close()
@@ -380,63 +433,101 @@ func bodyAllowedForStatus(status int) bool {
 	return true
 }
 
-// dynamicCompressionResponseWriter uses gzip/deflate compression on a response body only once the status code is known
-// so that http.ErrBodyNotAllowed can be avoided in the case of 204/304 response status.
+// dynamicCompressionResponseWriter lazily initializes gzip/deflate compression on the first Write
+// so that http.ErrBodyNotAllowed and empty-body trailer writes are avoided for 204/304/empty responses.
 type dynamicCompressionResponseWriter struct {
 	http.ResponseWriter
-	Encoding     string
-	writer       io.Writer
-	statusCode   int
-	deflateLevel int
+	Encoding      string
+	writer        io.Writer
+	statusCode    int
+	deflateLevel  int
+	headerWritten bool
 }
 
 func (w *dynamicCompressionResponseWriter) WriteHeader(statusCode int) {
+	if w.statusCode != 0 {
+		return
+	}
 	w.statusCode = statusCode
 
-	if w.writer == nil {
-		if !bodyAllowedForStatus(w.statusCode) {
-			// no body allowed so can't compress
-			// don't try to write compression header (1f 8b) to body to avoid http.ErrBodyNotAllowed
-			w.writer = w.ResponseWriter
-			w.ResponseWriter.WriteHeader(statusCode)
-			return
-		}
+	if !bodyAllowedForStatus(w.statusCode) {
+		// no body allowed so can't compress
+		// don't try to write compression header (1f 8b) to body to avoid http.ErrBodyNotAllowed
+		w.writer = w.ResponseWriter
+		w.headerWritten = true
+		w.ResponseWriter.WriteHeader(statusCode)
+	}
+}
 
-		switch w.Encoding {
-		case gzipHeader:
-			w.writer = gzip.NewWriter(w.ResponseWriter)
-			w.ResponseWriter.Header().Set(encoding.ContentEncodingHeader, gzipHeader)
-			w.ResponseWriter.Header().Del(encoding.ContentLengthHeader)
-		case deflateHeader:
-			var err error
-			w.writer, err = flate.NewWriter(w.ResponseWriter, w.deflateLevel)
-			if err != nil {
-				w.writer = w.ResponseWriter
-			} else {
-				w.ResponseWriter.Header().Set(encoding.ContentEncodingHeader, deflateHeader)
-				w.ResponseWriter.Header().Del(encoding.ContentLengthHeader)
-			}
-		case identityHeader, "":
-			w.ResponseWriter.Header().Set(encoding.ContentEncodingHeader, identityHeader)
-			fallthrough
-		// `*`, `identity` and others must fall through here to be served without compression
-		default:
-			w.writer = w.ResponseWriter
-		}
+func (w *dynamicCompressionResponseWriter) initWriter() {
+	if w.statusCode == 0 {
+		w.statusCode = http.StatusOK
 	}
 
-	w.ResponseWriter.WriteHeader(statusCode)
+	if !bodyAllowedForStatus(w.statusCode) {
+		w.writer = w.ResponseWriter
+		w.headerWritten = true
+		w.ResponseWriter.WriteHeader(w.statusCode)
+		return
+	}
+
+	switch w.Encoding {
+	case gzipHeader:
+		gz, err := gzip.NewWriterLevel(w.ResponseWriter, w.deflateLevel)
+		if err != nil {
+			w.writer = w.ResponseWriter
+		} else {
+			w.writer = gz
+			w.Header().Set(encoding.ContentEncodingHeader, gzipHeader)
+			w.Header().Del(encoding.ContentLengthHeader)
+			addVaryHeader(w.Header(), encoding.AcceptEncodingHeader)
+		}
+	case deflateHeader:
+		fl, err := flate.NewWriter(w.ResponseWriter, w.deflateLevel)
+		if err != nil {
+			w.writer = w.ResponseWriter
+		} else {
+			w.writer = fl
+			w.Header().Set(encoding.ContentEncodingHeader, deflateHeader)
+			w.Header().Del(encoding.ContentLengthHeader)
+			addVaryHeader(w.Header(), encoding.AcceptEncodingHeader)
+		}
+	case identityHeader, "":
+		w.ResponseWriter.Header().Set(encoding.ContentEncodingHeader, identityHeader)
+		fallthrough
+	// `*`, `identity` and others must fall through here to be served without compression
+	default:
+		w.writer = w.ResponseWriter
+	}
+
+	w.headerWritten = true
+	w.ResponseWriter.WriteHeader(w.statusCode)
+}
+
+func addVaryHeader(h http.Header, value string) {
+	for _, existing := range h.Values(varyHeader) {
+		for _, part := range strings.Split(existing, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), value) {
+				return
+			}
+		}
+	}
+	h.Add(varyHeader, value)
 }
 
 func (w *dynamicCompressionResponseWriter) Write(data []byte) (int, error) {
-	if w.statusCode == 0 {
-		w.WriteHeader(http.StatusOK)
+	if !w.headerWritten {
+		w.initWriter()
 	}
 
 	return w.writer.Write(data)
 }
 
 func (w *dynamicCompressionResponseWriter) Close() error {
+	if !w.headerWritten && w.statusCode != 0 {
+		w.headerWritten = true
+		w.ResponseWriter.WriteHeader(w.statusCode)
+	}
 	if rc, ok := w.writer.(io.Closer); ok {
 		return rc.Close()
 	}
@@ -494,18 +585,4 @@ func logRequestResponse(corID string, w *responseWriter, r *http.Request) {
 	}
 
 	log.FromContext(r.Context()).LogAttrs(r.Context(), slog.LevelDebug, "request log", attrs...)
-}
-
-// stripQueryString returns a path without the query string.
-func stripQueryString(path string) (string, error) {
-	u, err := url.Parse(path)
-	if err != nil {
-		return "", err
-	}
-
-	if len(u.RawQuery) == 0 {
-		return path, nil
-	}
-
-	return path[:len(path)-len(u.RawQuery)-1], nil
 }

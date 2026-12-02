@@ -4,14 +4,21 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
+	"github.com/beatlabs/patron/correlation"
 	"github.com/beatlabs/patron/internal/test"
+	patronmetric "github.com/beatlabs/patron/observability/metric"
 	patrontrace "github.com/beatlabs/patron/observability/trace"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	tracesdk "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.uber.org/goleak"
@@ -326,4 +333,86 @@ type stubProcessor struct {
 func (sp stubProcessor) process(_ context.Context, b Batch) {
 	_, err := b.ACK()
 	require.NoError(sp.t, err)
+}
+
+func TestCreateBatch_IsolatesMessageContextsAndSpans(t *testing.T) {
+	t.Cleanup(func() { traceExporter.Reset() })
+
+	cmp := &Component{
+		queue: queue{name: queueName, url: "http://localhost/queue"},
+		api:   newStubSQSAPI(),
+	}
+
+	output := &sqs.ReceiveMessageOutput{
+		Messages: []types.Message{
+			{
+				MessageId: aws.String("msg-1"),
+				MessageAttributes: map[string]types.MessageAttributeValue{
+					correlation.HeaderID: {DataType: aws.String("String"), StringValue: aws.String("cor-1")},
+				},
+			},
+			{
+				MessageId: aws.String("msg-2"),
+				MessageAttributes: map[string]types.MessageAttributeValue{
+					correlation.HeaderID: {DataType: aws.String("String"), StringValue: aws.String("cor-2")},
+				},
+			},
+		},
+	}
+
+	btc := cmp.createBatch(context.Background(), output)
+	require.Len(t, btc.Messages(), 2)
+
+	msg1 := btc.Messages()[0]
+	msg2 := btc.Messages()[1]
+
+	assert.Equal(t, "cor-1", correlation.IDFromContext(msg1.Context()))
+	assert.Equal(t, "cor-2", correlation.IDFromContext(msg2.Context()))
+
+	// End spans via NACK so they are exported.
+	msg1.NACK()
+	msg2.NACK()
+
+	require.NoError(t, tracePublisher.ForceFlush(context.Background()))
+	spans := traceExporter.GetSpans()
+	require.Len(t, spans, 2)
+
+	// Message 2's span must NOT be a child of Message 1's span.
+	assert.False(t, spans[0].Parent.IsValid())
+	assert.False(t, spans[1].Parent.IsValid())
+	assert.NotEqual(t, spans[0].SpanContext.TraceID(), spans[1].SpanContext.TraceID())
+}
+
+func TestObserverMessageAge_UsesMilliseconds(t *testing.T) {
+	ctx := context.Background()
+	shutdown, collect := test.SetupMetrics(ctx, t)
+	defer shutdown()
+
+	// Re-bind gauge to test meter provider.
+	origGauge := messageAgeGauge
+	t.Cleanup(func() { messageAgeGauge = origGauge })
+	messageAgeGauge = patronmetric.Float64Gauge(packageName, "sqs.message.age", "SQS message age.", "s")
+
+	sent := time.Now().UTC().Add(-5 * time.Second).UnixMilli()
+	observerMessageAge(ctx, queueName, map[string]string{
+		sqsAttributeSentTimestamp: strconv.FormatInt(sent, 10),
+	})
+
+	rm := collect(1)
+	var recorded float64
+	found := false
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name == "sqs.message.age" {
+				gauge, ok := m.Data.(metricdata.Gauge[float64])
+				require.True(t, ok)
+				require.Len(t, gauge.DataPoints, 1)
+				recorded = gauge.DataPoints[0].Value
+				found = true
+			}
+		}
+	}
+	require.True(t, found, "expected sqs.message.age metric to be recorded")
+	assert.GreaterOrEqual(t, recorded, 4.0)
+	assert.Less(t, recorded, 60.0)
 }

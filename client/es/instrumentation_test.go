@@ -73,3 +73,34 @@ func TestInstrumentation_FailureEmitsMetric(t *testing.T) {
 		t.Fatalf("expected %s metric to be recorded on failure", metricName)
 	}
 }
+
+func TestInstrumentation_ReusesDurationHistogram(t *testing.T) {
+	ctx := context.Background()
+	shutdown, collect := test.SetupMetrics(ctx, t)
+	defer shutdown()
+
+	instr := newMetricInstrumentation("1.0.0")
+	om, ok := instr.(*otelMetricInstrumentation)
+	if !ok {
+		t.Fatalf("expected *otelMetricInstrumentation")
+	}
+	if om.durationHistogram == nil {
+		t.Fatalf("expected durationHistogram to be initialized on construction")
+	}
+	initialHist := om.durationHistogram
+
+	for range 3 {
+		reqCtx := instr.Start(ctx, "indices.get")
+		instr.AfterResponse(reqCtx, &http.Response{StatusCode: http.StatusOK, Header: http.Header{}})
+		instr.Close(reqCtx)
+	}
+
+	if om.durationHistogram != initialHist {
+		t.Fatalf("expected durationHistogram to be reused across requests")
+	}
+
+	rm := collect(1)
+	if len(rm.ScopeMetrics) == 0 {
+		t.Fatalf("expected metrics to be recorded")
+	}
+}

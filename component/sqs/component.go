@@ -242,15 +242,15 @@ func (c *Component) createBatch(ctx context.Context, output *sqs.ReceiveMessageO
 
 		corID := getCorrelationID(msg.MessageAttributes)
 
-		ctx = otel.GetTextMapPropagator().Extract(ctx, &consumerMessageCarrier{msg: &msg}) // nolint:gosec
+		msgCtx := otel.GetTextMapPropagator().Extract(ctx, &consumerMessageCarrier{msg: &msg}) // nolint:gosec
 
-		ctx, sp := patrontrace.StartSpan(ctx, consumerComponent, trace.WithSpanKind(trace.SpanKindConsumer))
+		msgCtx, sp := patrontrace.StartSpan(msgCtx, consumerComponent, trace.WithSpanKind(trace.SpanKindConsumer))
 
-		ctx = correlation.ContextWithID(ctx, corID)
-		ctx = log.WithContext(ctx, slog.With(slog.String(correlation.ID, corID)))
+		msgCtx = correlation.ContextWithID(msgCtx, corID)
+		msgCtx = log.WithContext(msgCtx, slog.With(slog.String(correlation.ID, corID)))
 
 		btc.messages = append(btc.messages, message{
-			ctx:   ctx,
+			ctx:   msgCtx,
 			queue: c.queue,
 			api:   c.api,
 			msg:   msg,

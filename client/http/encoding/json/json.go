@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 
 	"github.com/beatlabs/patron/encoding"
@@ -33,16 +34,26 @@ func NewRequest(ctx context.Context, method string, url string, payload any) (*h
 
 // FromResponse checks for valid headers and decodes the payload.
 func FromResponse(ctx context.Context, rsp *http.Response, payload any) error {
+	if rsp == nil {
+		return errors.New("response is nil")
+	}
+
+	if rsp.Body != nil {
+		defer func() {
+			if err := rsp.Body.Close(); err != nil {
+				log.FromContext(ctx).Error("failed to close response body", log.ErrorAttr(err))
+			}
+		}()
+	}
+
 	err := validateContentTypeHeader(rsp)
 	if err != nil {
 		return err
 	}
 
-	defer func() {
-		if err := rsp.Body.Close(); err != nil {
-			log.FromContext(ctx).Error("failed to close response body", log.ErrorAttr(err))
-		}
-	}()
+	if rsp.Body == nil {
+		return errors.New("response body is nil")
+	}
 
 	buf, err := io.ReadAll(rsp.Body)
 	if err != nil {
@@ -62,10 +73,10 @@ func validateContentTypeHeader(rsp *http.Response) error {
 		return errors.New("response content type header value is missing")
 	}
 
-	switch header[0] {
-	case json.Type, json.TypeCharset:
-		return nil
-	default:
+	mediaType, _, err := mime.ParseMediaType(header[0])
+	if err != nil || mediaType != json.Type {
 		return fmt.Errorf("invalid content type provided: %s", header[0])
 	}
+
+	return nil
 }

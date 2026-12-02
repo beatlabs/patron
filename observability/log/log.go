@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"slices"
 	"sync"
 )
 
@@ -25,10 +26,21 @@ var (
 
 // Setup sets up the logger with the given configuration.
 func Setup(cfg *Config) error {
+	if cfg == nil {
+		return errors.New("log config is nil")
+	}
+
+	copied := *cfg
+	copied.Attributes = slices.Clone(cfg.Attributes)
+
 	logCfgMu.Lock()
-	logCfg = cfg
-	logCfgMu.Unlock()
-	return setDefaultLogger(cfg)
+	defer logCfgMu.Unlock()
+
+	if err := setDefaultLogger(&copied); err != nil {
+		return err
+	}
+	logCfg = &copied
+	return nil
 }
 
 // SetLevel sets the logger level.
@@ -38,8 +50,13 @@ func SetLevel(lvl string) error {
 	if logCfg == nil {
 		return errors.New("logger not configured, call Setup first")
 	}
-	logCfg.Level = lvl
-	return setDefaultLogger(logCfg)
+	updated := *logCfg
+	updated.Level = lvl
+	if err := setDefaultLogger(&updated); err != nil {
+		return err
+	}
+	logCfg = &updated
+	return nil
 }
 
 func setDefaultLogger(cfg *Config) error {

@@ -39,7 +39,9 @@ func NewWithEvict[k comparable, v any](size int, useCase string, onEvict func(k,
 	cache.SetupMetricsOnce()
 
 	chc, err := lru.NewWithEvict[k, v](size, func(key k, value v) {
-		onEvict(key, value)
+		if onEvict != nil {
+			onEvict(key, value)
+		}
 		cache.ObserveEviction(context.Background(), lruEvictAttribute, cache.UseCaseAttribute(useCase))
 	})
 	if err != nil {

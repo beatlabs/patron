@@ -233,6 +233,13 @@ func shouldRetryProcessingAttempt(componentError, handlerError error, current, r
 	return current < retries, err
 }
 
+type kafkaClient interface {
+	PollFetches(ctx context.Context) kgo.Fetches
+	CommitRecords(ctx context.Context, rs ...*kgo.Record) error
+	MarkCommitRecords(rs ...*kgo.Record)
+	AllowRebalance()
+}
+
 type consumerHandler struct {
 	ctx context.Context
 
@@ -244,6 +251,7 @@ type consumerHandler struct {
 
 	// buffer
 	batchSize                 uint
+	batchTimeout              time.Duration
 	ticker                    *time.Ticker
 	batchMessageDeduplication bool
 
@@ -277,6 +285,7 @@ func newConsumerHandler(ctx context.Context, name, group string, kotelTracer *ko
 		group:                     group,
 		kotelTracer:               kotelTracer,
 		batchSize:                 batchSize,
+		batchTimeout:              batchTimeout,
 		batchMessageDeduplication: batchMessageDeduplication,
 		ticker:                    time.NewTicker(batchTimeout),
 		recBuf:                    make([]*kgo.Record, 0, batchSize),
@@ -287,7 +296,13 @@ func newConsumerHandler(ctx context.Context, name, group string, kotelTracer *ko
 	}
 }
 
-func (c *consumerHandler) consume(ctx context.Context, cl *kgo.Client) error {
+func (c *consumerHandler) hasBufferedRecords() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.recBuf) > 0
+}
+
+func (c *consumerHandler) consume(ctx context.Context, cl kafkaClient) error {
 	defer c.ticker.Stop()
 
 	for {
@@ -303,58 +318,95 @@ func (c *consumerHandler) consume(ctx context.Context, cl *kgo.Client) error {
 			return nil
 		}
 
-		fetches := cl.PollFetches(ctx)
-		if fetches.IsClientClosed() {
+		closed, err := c.pollOnce(ctx, cl)
+		if err != nil {
+			return err
+		}
+		if closed {
 			return nil
-		}
-
-		for _, fetchErr := range fetches.Errors() {
-			if !errors.Is(fetchErr.Err, context.Canceled) {
-				slog.Error("fetch error", slog.String("topic", fetchErr.Topic),
-					slog.Int("partition", int(fetchErr.Partition)), log.ErrorAttr(fetchErr.Err))
-			}
-		}
-
-		fetches.EachPartition(func(ftp kgo.FetchTopicPartition) {
-			for _, rec := range ftp.Records {
-				slog.Debug("message claimed", slog.String("value", string(rec.Value)),
-					slog.Time("timestamp", rec.Timestamp), slog.String("topic", rec.Topic))
-				topicPartitionOffsetDiffGaugeSet(c.ctx, c.group, rec.Topic, rec.Partition, ftp.HighWatermark, rec.Offset)
-				messageStatusCountInc(c.ctx, messageReceived, c.group, rec.Topic)
-
-				c.mu.Lock()
-				if c.err != nil {
-					c.mu.Unlock()
-					return
-				}
-				c.recBuf = append(c.recBuf, rec)
-				shouldFlush := uint(len(c.recBuf)) >= c.batchSize
-				c.mu.Unlock()
-
-				if shouldFlush {
-					if err := c.flush(cl); err != nil {
-						c.setErr(err)
-						return
-					}
-				}
-			}
-		})
-
-		if c.getErr() != nil {
-			return c.getErr()
-		}
-
-		select {
-		case <-c.ticker.C:
-			if err := c.flush(cl); err != nil {
-				return err
-			}
-		default:
 		}
 	}
 }
 
-func (c *consumerHandler) flush(cl *kgo.Client) error {
+func (c *consumerHandler) pollOnce(ctx context.Context, cl kafkaClient) (bool, error) {
+	pollCtx := ctx
+	var pollCancel context.CancelFunc
+	if c.hasBufferedRecords() {
+		pollCtx, pollCancel = context.WithTimeout(ctx, c.batchTimeout)
+	}
+
+	fetches := cl.PollFetches(pollCtx)
+	pollTimedOut := pollCancel != nil && errors.Is(pollCtx.Err(), context.DeadlineExceeded)
+	if pollCancel != nil {
+		pollCancel()
+	}
+
+	if fetches.IsClientClosed() {
+		return true, nil
+	}
+
+	defer c.allowRebalance(cl)
+
+	for _, fetchErr := range fetches.Errors() {
+		if errors.Is(fetchErr.Err, context.Canceled) {
+			continue
+		}
+		if pollTimedOut && errors.Is(fetchErr.Err, context.DeadlineExceeded) {
+			continue
+		}
+		slog.Error("fetch error", slog.String("topic", fetchErr.Topic),
+			slog.Int("partition", int(fetchErr.Partition)), log.ErrorAttr(fetchErr.Err))
+	}
+
+	fetches.EachPartition(func(ftp kgo.FetchTopicPartition) {
+		for _, rec := range ftp.Records {
+			slog.Debug("message claimed", slog.String("value", string(rec.Value)),
+				slog.Time("timestamp", rec.Timestamp), slog.String("topic", rec.Topic))
+			topicPartitionOffsetDiffGaugeSet(c.ctx, c.group, rec.Topic, rec.Partition, ftp.HighWatermark, rec.Offset)
+			messageStatusCountInc(c.ctx, messageReceived, c.group, rec.Topic)
+
+			c.mu.Lock()
+			if c.err != nil {
+				c.mu.Unlock()
+				return
+			}
+			c.recBuf = append(c.recBuf, rec)
+			shouldFlush := uint(len(c.recBuf)) >= c.batchSize
+			c.mu.Unlock()
+
+			if shouldFlush {
+				if err := c.flush(cl); err != nil {
+					c.setErr(err)
+					return
+				}
+			}
+		}
+	})
+
+	if c.getErr() != nil {
+		return false, c.getErr()
+	}
+
+	shouldFlushOnTimeout := false
+	select {
+	case <-c.ticker.C:
+		shouldFlushOnTimeout = true
+	default:
+	}
+	if pollTimedOut {
+		shouldFlushOnTimeout = true
+	}
+
+	if shouldFlushOnTimeout {
+		if err := c.flush(cl); err != nil {
+			return false, err
+		}
+	}
+
+	return false, nil
+}
+
+func (c *consumerHandler) flush(cl kafkaClient) error {
 	// Snapshot and clear recBuf under the lock so proc and commit run outside it,
 	// preventing a deadlock when OnPartitionsAssigned fires during proc execution.
 	c.mu.Lock()
@@ -374,13 +426,18 @@ func (c *consumerHandler) flush(cl *kgo.Client) error {
 		recordSpans = append(recordSpans, recordSpan{record: rec, span: sp})
 	}
 
+	procRecords := records
 	if c.batchMessageDeduplication {
-		records = deduplicateRecords(records)
+		procRecords = deduplicateRecords(records)
 	}
 
-	err := c.proc(c.ctx, records)
+	err := c.proc(c.ctx, procRecords)
 	if err != nil {
 		if errors.Is(c.ctx.Err(), context.Canceled) {
+			for _, rs := range recordSpans {
+				patrontrace.SetSpanError(rs.span, "context canceled", err)
+				rs.span.End()
+			}
 			c.allowRebalance(cl)
 			return fmt.Errorf("context was cancelled after processing error: %w", err)
 		}
@@ -390,13 +447,14 @@ func (c *consumerHandler) flush(cl *kgo.Client) error {
 			c.allowRebalance(cl)
 			return err
 		}
+	} else {
+		for _, rs := range recordSpans {
+			patrontrace.SetSpanSuccess(rs.span)
+			rs.span.End()
+		}
 	}
 
 	c.processedMessages = true
-	for _, rs := range recordSpans {
-		patrontrace.SetSpanSuccess(rs.span)
-		rs.span.End()
-	}
 
 	if cl != nil {
 		if c.manualCommit {
@@ -435,6 +493,10 @@ func (c *consumerHandler) executeFailureStrategy(recordSpans []recordSpan, err e
 		}
 		slog.Error("could not process message(s) so skipping with error", log.ErrorAttr(err))
 	default:
+		for _, rs := range recordSpans {
+			patrontrace.SetSpanError(rs.span, "unknown failure strategy", err)
+			rs.span.End()
+		}
 		slog.Error("unknown failure strategy executed")
 		return fmt.Errorf("unknown failure strategy: %v", c.failStrategy)
 	}
@@ -455,7 +517,7 @@ func (c *consumerHandler) getContextWithCorrelation(rec *kgo.Record) (context.Co
 	return ctx, sp
 }
 
-func (c *consumerHandler) allowRebalance(cl *kgo.Client) {
+func (c *consumerHandler) allowRebalance(cl kafkaClient) {
 	if c.manualCommit && cl != nil {
 		cl.AllowRebalance()
 	}
@@ -489,19 +551,29 @@ func getCorrelationID(hh []kgo.RecordHeader) string {
 	return uuid.New().String()
 }
 
-// deduplicateRecords takes a slice of records and de-duplicates based on the Key of those records.
+type dedupKey struct {
+	topic     string
+	partition int32
+	key       string
+}
+
+// deduplicateRecords takes a slice of records and de-duplicates based on the (Topic, Partition, Key) of those records.
+// Records with an empty or nil key are not deduplicated.
 // This function assumes that records are ordered from old to new, and relies on Kafka ordering guarantees within
 // partitions. This is the default behaviour from Kafka unless the Producer altered the partition hashing behaviour in
 // a nondeterministic way.
 func deduplicateRecords(records []*kgo.Record) []*kgo.Record {
-	latest := make(map[string]*kgo.Record, len(records))
+	latest := make(map[dedupKey]*kgo.Record, len(records))
 	for _, rec := range records {
-		latest[string(rec.Key)] = rec
+		if len(rec.Key) == 0 {
+			continue
+		}
+		latest[dedupKey{topic: rec.Topic, partition: rec.Partition, key: string(rec.Key)}] = rec
 	}
 
-	deduplicated := make([]*kgo.Record, 0, len(latest))
+	deduplicated := make([]*kgo.Record, 0, len(records))
 	for _, rec := range records {
-		if latest[string(rec.Key)] == rec {
+		if len(rec.Key) == 0 || latest[dedupKey{topic: rec.Topic, partition: rec.Partition, key: string(rec.Key)}] == rec {
 			deduplicated = append(deduplicated, rec)
 		}
 	}

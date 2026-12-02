@@ -7,9 +7,11 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/beatlabs/patron/correlation"
 	"github.com/beatlabs/patron/observability"
+	"github.com/beatlabs/patron/observability/log"
 	patronmetric "github.com/beatlabs/patron/observability/metric"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/plugin/kotel"
@@ -20,9 +22,10 @@ import (
 )
 
 const (
-	packageName       = "kafka"
-	deliveryTypeSync  = "sync"
-	deliveryTypeAsync = "async"
+	packageName              = "kafka"
+	deliveryTypeSync         = "sync"
+	deliveryTypeAsync        = "async"
+	defaultCloseFlushTimeout = 30 * time.Second
 )
 
 var (
@@ -42,7 +45,8 @@ func publishCountAdd(ctx context.Context, attrs ...attribute.KeyValue) {
 
 // Producer is a Kafka producer that supports both synchronous and asynchronous message sending.
 type Producer struct {
-	client *kgo.Client
+	client       *kgo.Client
+	flushTimeout time.Duration
 }
 
 // New creates a new Kafka producer with the specified brokers and options.
@@ -70,7 +74,7 @@ func New(brokers []string, opts ...OptionFunc) (*Producer, error) {
 		return nil, fmt.Errorf("failed to create producer: %w", err)
 	}
 
-	return &Producer{client: cl}, nil
+	return &Producer{client: cl, flushTimeout: defaultCloseFlushTimeout}, nil
 }
 
 // Send sends one or more messages synchronously. It returns the produced records
@@ -78,6 +82,12 @@ func New(brokers []string, opts ...OptionFunc) (*Producer, error) {
 func (p *Producer) Send(ctx context.Context, records ...*kgo.Record) ([]*kgo.Record, error) {
 	if len(records) == 0 {
 		return nil, errors.New("records are empty or nil")
+	}
+
+	for _, rec := range records {
+		if rec == nil {
+			return nil, errors.New("record is nil")
+		}
 	}
 
 	for _, rec := range records {
@@ -108,12 +118,27 @@ func (p *Producer) Send(ctx context.Context, records ...*kgo.Record) ([]*kgo.Rec
 
 // SendAsync sends a message asynchronously. Any producer errors are sent to the provided error channel.
 func (p *Producer) SendAsync(ctx context.Context, rec *kgo.Record, chErr chan<- error) {
+	if rec == nil {
+		if chErr != nil {
+			select {
+			case chErr <- errors.New("record is nil"):
+			case <-ctx.Done():
+			}
+		}
+		return
+	}
+
 	injectCorrelationHeader(ctx, rec)
 
 	p.client.Produce(ctx, rec, func(r *kgo.Record, err error) {
 		if err != nil {
 			publishCountAdd(context.Background(), deliveryTypeAsyncAttr, observability.FailedAttribute, topicAttribute(r.Topic))
-			chErr <- fmt.Errorf("failed to send message: %w", err)
+			if chErr != nil {
+				select {
+				case chErr <- fmt.Errorf("failed to send message: %w", err):
+				case <-ctx.Done():
+				}
+			}
 			return
 		}
 		publishCountAdd(context.Background(), deliveryTypeAsyncAttr, observability.SucceededAttribute, topicAttribute(r.Topic))
@@ -122,7 +147,17 @@ func (p *Producer) SendAsync(ctx context.Context, rec *kgo.Record, chErr chan<- 
 
 // Close flushes any buffered records and then shuts down the producer.
 func (p *Producer) Close() {
-	p.client.Flush(context.Background())
+	timeout := p.flushTimeout
+	if timeout <= 0 {
+		timeout = defaultCloseFlushTimeout
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	if err := p.client.Flush(ctx); err != nil {
+		slog.Error("failed to flush kafka producer on close", log.ErrorAttr(err))
+	}
 	p.client.Close()
 }
 

@@ -28,10 +28,16 @@ func WithFailureStrategy(fs FailStrategy) OptionFunc {
 	}
 }
 
+const defaultCheckTopicTimeout = 10 * time.Second
+
 // WithCheckTopic checks whether the component-configured topics exist in the broker.
 func WithCheckTopic() OptionFunc {
 	return func(c *Component) error {
-		cl, err := kgo.NewClient(kgo.SeedBrokers(c.brokers...))
+		opts := make([]kgo.Opt, 0, 1+len(c.opts))
+		opts = append(opts, kgo.SeedBrokers(c.brokers...))
+		opts = append(opts, c.opts...)
+
+		cl, err := kgo.NewClient(opts...)
 		if err != nil {
 			return fmt.Errorf("failed to create client: %w", err)
 		}
@@ -45,7 +51,10 @@ func WithCheckTopic() OptionFunc {
 			req.Topics = append(req.Topics, rt)
 		}
 
-		shards := cl.RequestSharded(context.Background(), req)
+		ctx, cancel := context.WithTimeout(context.Background(), defaultCheckTopicTimeout)
+		defer cancel()
+
+		shards := cl.RequestSharded(ctx, req)
 		existingTopics := make(map[string]struct{}, len(c.topics))
 		for _, shard := range shards {
 			if shard.Err != nil {
@@ -111,8 +120,8 @@ func WithBatchSize(size uint) OptionFunc {
 // without new messages coming in, the messages in the buffer would get processed as a batch.
 func WithBatchTimeout(timeout time.Duration) OptionFunc {
 	return func(c *Component) error {
-		if timeout < 0 {
-			return errors.New("batch timeout should greater than or equal to zero")
+		if timeout <= 0 {
+			return errors.New("batch timeout should be greater than zero")
 		}
 		c.batchTimeout = timeout
 		return nil

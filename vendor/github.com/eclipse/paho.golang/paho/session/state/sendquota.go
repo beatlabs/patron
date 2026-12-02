@@ -18,7 +18,6 @@ package state
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 )
 
@@ -46,16 +45,21 @@ var ErrUnexpectedRelease = errors.New("release called when quota at initial valu
 
 // newSendQuota creates a new tracker limited to quota concurrent messages
 func newSendQuota(quota uint16) *sendQuota {
-	w := &sendQuota{initialQuota: quota, quota: quota}
+	w := &sendQuota{initialQuota: int(quota), quota: int(quota)}
 	return w
 }
 
 // sendQuota provides a way to bound concurrent access to a resource.
 // The callers can request access with a given weight.
+//
+// quota is a signed counter: Retransmit (noWait) decrements it without blocking, so on a
+// reconnect that retransmits more stored messages than the receive maximum it can legitimately
+// go negative (over-allocated). It must therefore be a signed type — a uint16 here would wrap to
+// a large value, permanently defeating the receive-maximum bound and breaking Release.
 type sendQuota struct {
 	mu           sync.Mutex
-	initialQuota uint16
-	quota        uint16
+	initialQuota int
+	quota        int
 	waiters      []chan<- struct{} // using a slice because would generally expect this to be small
 }
 
@@ -97,7 +101,6 @@ func (s *sendQuota) acquire(ctx context.Context, noWait bool) error {
 			// Acquired the semaphore after we were cancelled. Rather than trying to
 			// fix up the queue, just pretend we didn't notice the cancellation.
 			err = nil
-			fmt.Println("quota released entry but ready so nil error ", s.quota)
 		default:
 			// Remove ourselves from the list of waiters
 			for i, r := range s.waiters {

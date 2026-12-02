@@ -12,7 +12,8 @@ import (
 )
 
 const (
-	testTopic = "test-topic"
+	testTopic             = "test-topic"
+	testUnreachableBroker = "localhost:19092"
 )
 
 func TestNew(t *testing.T) {
@@ -73,7 +74,7 @@ func TestWithKafkaOptions(t *testing.T) {
 func TestSendAsync_Failure(t *testing.T) {
 	t.Parallel()
 
-	p, err := New([]string{"localhost:19092"})
+	p, err := New([]string{testUnreachableBroker})
 	require.NoError(t, err)
 	p.client.Close()
 
@@ -111,6 +112,138 @@ func TestSend_Validation(t *testing.T) {
 		_, err := p.Send(context.Background(), []*kgo.Record{}...)
 
 		require.EqualError(t, err, "records are empty or nil")
+	})
+
+	t.Run("nil record element returns error without mutating earlier records", func(t *testing.T) {
+		t.Parallel()
+
+		p := &Producer{}
+		validRec := &kgo.Record{Topic: testTopic, Value: []byte("test")}
+
+		_, err := p.Send(context.Background(), validRec, nil)
+
+		require.EqualError(t, err, "record is nil")
+		assert.Empty(t, validRec.Headers)
+	})
+}
+
+func TestSendAsync_NilRecordAndChannelGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil record sends error when channel is ready", func(t *testing.T) {
+		t.Parallel()
+
+		p := &Producer{}
+		chErr := make(chan error, 1)
+
+		p.SendAsync(context.Background(), nil, chErr)
+
+		select {
+		case err := <-chErr:
+			require.EqualError(t, err, "record is nil")
+		case <-time.After(time.Second):
+			t.Fatal("expected error on chErr")
+		}
+	})
+
+	t.Run("nil record with nil channel does not panic", func(t *testing.T) {
+		t.Parallel()
+
+		p := &Producer{}
+		assert.NotPanics(t, func() {
+			p.SendAsync(context.Background(), nil, nil)
+		})
+	})
+
+	t.Run("nil record with unbuffered channel and canceled ctx does not block", func(t *testing.T) {
+		t.Parallel()
+
+		p := &Producer{}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		chErr := make(chan error)
+
+		done := make(chan struct{})
+		go func() {
+			p.SendAsync(ctx, nil, chErr)
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("SendAsync blocked on unbuffered chErr with canceled context")
+		}
+	})
+
+	t.Run("produce failure with nil channel does not block", func(t *testing.T) {
+		t.Parallel()
+
+		p, err := New([]string{testUnreachableBroker})
+		require.NoError(t, err)
+		p.client.Close()
+
+		assert.NotPanics(t, func() {
+			p.SendAsync(context.Background(), &kgo.Record{Topic: testTopic, Value: []byte("test")}, nil)
+		})
+	})
+
+	t.Run("produce failure with unbuffered channel and canceled ctx does not block", func(t *testing.T) {
+		t.Parallel()
+
+		p, err := New([]string{testUnreachableBroker})
+		require.NoError(t, err)
+		p.client.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		chErr := make(chan error)
+
+		done := make(chan struct{})
+		go func() {
+			p.SendAsync(ctx, &kgo.Record{Topic: testTopic, Value: []byte("test")}, chErr)
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("SendAsync blocked on unbuffered chErr with canceled context")
+		}
+	})
+}
+
+func TestClose_FlushTimeout(t *testing.T) {
+	t.Parallel()
+
+	p, err := New([]string{"127.0.0.1:19092"})
+	require.NoError(t, err)
+	p.flushTimeout = 50 * time.Millisecond
+
+	p.SendAsync(context.Background(), &kgo.Record{Topic: testTopic, Value: []byte("test")}, nil)
+
+	done := make(chan struct{})
+	go func() {
+		p.Close()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close hung instead of respecting flush timeout")
+	}
+}
+
+func TestClose_DefaultFlushTimeout(t *testing.T) {
+	t.Parallel()
+
+	p, err := New([]string{testUnreachableBroker})
+	require.NoError(t, err)
+	p.flushTimeout = 0
+
+	assert.NotPanics(t, func() {
+		p.Close()
 	})
 }
 

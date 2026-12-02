@@ -35,6 +35,7 @@ func UseCaseAttribute(useCase string) attribute.KeyValue {
 }
 
 func observe(ctx context.Context, status attribute.KeyValue, attrs ...attribute.KeyValue) {
+	cacheOnce()
 	attrs = append(attrs, status)
 	cacheCounter.Add(ctx, 1, metric.WithAttributes(attrs...))
 }

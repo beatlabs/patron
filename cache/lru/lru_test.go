@@ -60,6 +60,27 @@ func TestNewWithEvict(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("nil onEvict does not panic on eviction", func(t *testing.T) {
+		c, err := NewWithEvict[string, string](1, "test", nil)
+		require.NoError(t, err)
+		require.NotNil(t, c)
+
+		ctx := context.Background()
+		require.NoError(t, c.Set(ctx, "a", "1"))
+		require.NotPanics(t, func() {
+			require.NoError(t, c.Set(ctx, "b", "2"))
+		})
+
+		_, ok, err := c.Get(ctx, "a")
+		require.NoError(t, err)
+		assert.False(t, ok)
+
+		val, ok, err := c.Get(ctx, "b")
+		require.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, "2", val)
+	})
 }
 
 func TestCacheOperations(t *testing.T) {

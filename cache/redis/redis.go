@@ -67,5 +67,13 @@ func (c *Cache) Remove(ctx context.Context, key string) error {
 
 // SetTTL registers a key-value pair to the cache, specifying an expiry time.
 func (c *Cache) SetTTL(ctx context.Context, key string, value any, ttl time.Duration) error {
-	return c.rdb.Do(ctx, "set", key, value, "px", int(ttl.Milliseconds())).Err()
+	if ttl <= 0 {
+		return errors.New("ttl must be positive")
+	}
+	return c.rdb.Set(ctx, key, value, ttl).Err()
+}
+
+// Close closes the underlying Redis client.
+func (c *Cache) Close() error {
+	return c.rdb.Close()
 }

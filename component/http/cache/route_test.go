@@ -93,6 +93,148 @@ func TestHTTPExecutor(t *testing.T) {
 	require.NoError(t, got.Err)
 	assert.Equal(t, []byte("payload"), got.Response.Bytes)
 	assert.Equal(t, "value", got.Response.Header.Get("X-Test"))
+	assert.Equal(t, http.StatusOK, got.Response.StatusCode)
 	assert.Equal(t, int64(10), got.LastValid)
 	assert.NotEmpty(t, got.Etag)
+}
+
+func TestResponseReadWriter_MultiWrite(t *testing.T) {
+	rw := newResponseReadWriter()
+	n1, err := rw.Write([]byte("hello "))
+	require.NoError(t, err)
+	assert.Equal(t, 6, n1)
+
+	n2, err := rw.Write([]byte("world"))
+	require.NoError(t, err)
+	assert.Equal(t, 5, n2)
+
+	b, err := rw.ReadAll()
+	require.NoError(t, err)
+	assert.Equal(t, "hello world", string(b))
+	assert.Equal(t, http.StatusOK, rw.statusCode)
+}
+
+func TestHandler_MultiWrite(t *testing.T) {
+	tc := newTestingCache()
+	tc.instant = func() int64 { return 1 }
+	origNow := NowSeconds
+	NowSeconds = func() int64 { return 1 }
+	t.Cleanup(func() { NowSeconds = origNow })
+
+	rc, errs := NewRouteCache(tc, Age{Min: time.Second, Max: 10 * time.Second})
+	require.Empty(t, errs)
+
+	calls := 0
+	hnd := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		_, err := w.Write([]byte("hello "))
+		assert.NoError(t, err)
+		_, err = w.Write([]byte("world"))
+		assert.NoError(t, err)
+	})
+
+	// First request (cache miss)
+	req1 := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/multi", nil)
+	rec1 := httptest.NewRecorder()
+	require.NoError(t, Handler(rec1, req1, rc, hnd))
+	assert.Equal(t, http.StatusOK, rec1.Code)
+	assert.Equal(t, "hello world", rec1.Body.String())
+	assert.Equal(t, 1, calls)
+
+	// Second request (cache hit)
+	req2 := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/multi", nil)
+	rec2 := httptest.NewRecorder()
+	require.NoError(t, Handler(rec2, req2, rc, hnd))
+	assert.Equal(t, http.StatusOK, rec2.Code)
+	assert.Equal(t, "hello world", rec2.Body.String())
+	assert.Equal(t, 1, calls)
+}
+
+func TestHandler_ErrorResponsesNotCached(t *testing.T) {
+	tc := newTestingCache()
+	tc.instant = func() int64 { return 1 }
+	origNow := NowSeconds
+	NowSeconds = func() int64 { return 1 }
+	t.Cleanup(func() { NowSeconds = origNow })
+
+	rc, errs := NewRouteCache(tc, Age{Min: time.Second, Max: 10 * time.Second})
+	require.Empty(t, errs)
+
+	calls := 0
+	hnd := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		http.Error(w, "boom", http.StatusInternalServerError)
+	})
+
+	for i := 1; i <= 2; i++ {
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/error", nil)
+		rec := httptest.NewRecorder()
+		require.NoError(t, Handler(rec, req, rc, hnd))
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Equal(t, "boom\n", rec.Body.String())
+		assert.Equal(t, i, calls)
+		assert.Empty(t, rec.Header().Get(HeaderCacheControl))
+	}
+	assert.Equal(t, 0, tc.setCount)
+}
+
+func TestHandler_CacheableStatusCodePreserved(t *testing.T) {
+	tc := newTestingCache()
+	tc.instant = func() int64 { return 1 }
+	origNow := NowSeconds
+	NowSeconds = func() int64 { return 1 }
+	t.Cleanup(func() { NowSeconds = origNow })
+
+	rc, errs := NewRouteCache(tc, Age{Min: time.Second, Max: 10 * time.Second})
+	require.Empty(t, errs)
+
+	calls := 0
+	hnd := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusCreated)
+		_, err := w.Write([]byte("created"))
+		assert.NoError(t, err)
+	})
+
+	for range 2 {
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/created", nil)
+		rec := httptest.NewRecorder()
+		require.NoError(t, Handler(rec, req, rc, hnd))
+		assert.Equal(t, http.StatusCreated, rec.Code)
+		assert.Equal(t, "created", rec.Body.String())
+	}
+	assert.Equal(t, 1, calls)
+}
+
+func TestHandler_EmptyAndMultiValueHeaders(t *testing.T) {
+	tc := newTestingCache()
+	tc.instant = func() int64 { return 1 }
+	origNow := NowSeconds
+	NowSeconds = func() int64 { return 1 }
+	t.Cleanup(func() { NowSeconds = origNow })
+
+	rc, errs := NewRouteCache(tc, Age{Min: time.Second, Max: 10 * time.Second})
+	require.Empty(t, errs)
+
+	hnd := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header()["X-Empty"] = []string{}
+		w.Header().Add("Set-Cookie", "a=1")
+		w.Header().Add("Set-Cookie", "b=2")
+		w.Header().Add("Vary", "Accept-Encoding")
+		w.Header().Add("Vary", "Origin")
+		_, err := w.Write([]byte("ok"))
+		assert.NoError(t, err)
+	})
+
+	for range 2 {
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/headers", nil)
+		rec := httptest.NewRecorder()
+		require.NotPanics(t, func() {
+			require.NoError(t, Handler(rec, req, rc, hnd))
+		})
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "ok", rec.Body.String())
+		assert.Equal(t, []string{"a=1", "b=2"}, rec.Header().Values("Set-Cookie"))
+		assert.Equal(t, []string{"Accept-Encoding", "Origin"}, rec.Header().Values("Vary"))
+	}
 }

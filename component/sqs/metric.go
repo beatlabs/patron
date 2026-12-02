@@ -42,7 +42,7 @@ func observerMessageAge(ctx context.Context, queue string, attrs map[string]stri
 	if err != nil {
 		return
 	}
-	messageAgeGauge.Record(ctx, time.Now().UTC().Sub(time.Unix(timestamp, 0)).Seconds(),
+	messageAgeGauge.Record(ctx, time.Now().UTC().Sub(time.UnixMilli(timestamp)).Seconds(),
 		metric.WithAttributes(queueAttributes(queue)))
 }
 

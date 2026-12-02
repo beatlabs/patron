@@ -155,7 +155,11 @@ func (c *Conn) QueryRow(ctx context.Context, query string, args ...any) *sql.Row
 	defer sp.End()
 	start := time.Now()
 	row := c.conn.QueryRowContext(ctx, query, args...)
-	observeDuration(ctx, start, op, nil)
+	err := row.Err()
+	observeDuration(ctx, start, op, err)
+	if err != nil {
+		patrontrace.SetSpanError(sp, op, err)
+	}
 	return row
 }
 
@@ -324,7 +328,11 @@ func (db *DB) QueryRow(ctx context.Context, query string, args ...any) *sql.Row 
 	defer sp.End()
 	start := time.Now()
 	row := db.db.QueryRowContext(ctx, query, args...)
-	observeDuration(ctx, start, op, nil)
+	err := row.Err()
+	observeDuration(ctx, start, op, err)
+	if err != nil {
+		patrontrace.SetSpanError(sp, op, err)
+	}
 	return row
 }
 
@@ -414,7 +422,11 @@ func (s *Stmt) QueryRow(ctx context.Context, args ...any) *sql.Row {
 	defer sp.End()
 	start := time.Now()
 	row := s.stmt.QueryRowContext(ctx, args...)
-	observeDuration(ctx, start, op, nil)
+	err := row.Err()
+	observeDuration(ctx, start, op, err)
+	if err != nil {
+		patrontrace.SetSpanError(sp, op, err)
+	}
 	return row
 }
 
@@ -492,7 +504,11 @@ func (tx *Tx) QueryRow(ctx context.Context, query string, args ...any) *sql.Row 
 	defer sp.End()
 	start := time.Now()
 	row := tx.tx.QueryRowContext(ctx, query, args...)
-	observeDuration(ctx, start, op, nil)
+	err := row.Err()
+	observeDuration(ctx, start, op, err)
+	if err != nil {
+		patrontrace.SetSpanError(sp, op, err)
+	}
 	return row
 }
 

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -101,6 +102,57 @@ func TestTracedClient_Do_Redirect(t *testing.T) {
 	require.Errorf(t, err, "stop redirects")
 	assert.NotNil(t, res)
 	assert.Equal(t, http.StatusSeeOther, res.StatusCode)
+}
+
+type trackingRoundTripper struct {
+	bodyClosed bool
+}
+
+func (rt *trackingRoundTripper) RoundTrip(_ *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusSeeOther,
+		Header:     http.Header{"Location": []string{"https://example.com"}},
+		Body: &closeTrackReadCloser{
+			Reader: strings.NewReader("redirect"),
+			onClose: func() {
+				rt.bodyClosed = true
+			},
+		},
+	}, nil
+}
+
+type closeTrackReadCloser struct {
+	io.Reader
+	onClose func()
+}
+
+func (c *closeTrackReadCloser) Close() error {
+	if c.onClose != nil {
+		c.onClose()
+	}
+	return nil
+}
+
+func TestTracedClient_Do_RedirectWithCircuitBreaker(t *testing.T) {
+	rt := &trackingRoundTripper{}
+	c, err := New(
+		WithTransport(rt),
+		WithCircuitBreaker("redirect-cb", circuitbreaker.Setting{}),
+		WithCheckRedirect(func(_ *http.Request, _ []*http.Request) error {
+			return errors.New("stop redirects")
+		}),
+	)
+	require.NoError(t, err)
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.com", nil)
+	require.NoError(t, err)
+
+	res, err := c.Do(req)
+	require.ErrorContains(t, err, "stop redirects")
+	assert.NotNil(t, res)
+	assert.Equal(t, http.StatusSeeOther, res.StatusCode)
+	assert.True(t, rt.bodyClosed)
+	require.NoError(t, res.Body.Close())
 }
 
 func TestNew(t *testing.T) {
@@ -232,6 +284,55 @@ func TestTracedClient_Do_DecompressError(t *testing.T) {
 	assert.Nil(t, rsp)
 }
 
+func TestTracedClient_Do_DecompressHeaders(t *testing.T) {
+	const msg = "hello, patron headers!"
+
+	makeServer := func(enc string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			var b bytes.Buffer
+			switch enc {
+			case encodingGzip:
+				cw := gzip.NewWriter(&b)
+				_, _ = cw.Write([]byte(msg))
+				_ = cw.Close()
+			case encodingDeflate:
+				cw, _ := flate.NewWriter(&b, 8)
+				_, _ = cw.Write([]byte(msg))
+				_ = cw.Close()
+			}
+			w.Header().Set(encoding.ContentEncodingHeader, enc)
+			w.Header().Set(encoding.ContentLengthHeader, strconv.Itoa(b.Len()))
+			_, _ = w.Write(b.Bytes())
+		}))
+	}
+
+	c, err := New(WithTransport(&http.Transport{DisableCompression: true}))
+	require.NoError(t, err)
+
+	for _, enc := range []string{encodingGzip, encodingDeflate} {
+		t.Run(enc, func(t *testing.T) {
+			ts := makeServer(enc)
+			defer ts.Close()
+
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL, nil)
+			require.NoError(t, err)
+
+			rsp, err := c.Do(req)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, rsp.Body.Close()) }()
+
+			assert.Empty(t, rsp.Header.Get(encoding.ContentEncodingHeader))
+			assert.Empty(t, rsp.Header.Get(encoding.ContentLengthHeader))
+			assert.Equal(t, int64(-1), rsp.ContentLength)
+			assert.True(t, rsp.Uncompressed)
+
+			data, err := io.ReadAll(rsp.Body)
+			require.NoError(t, err)
+			assert.Equal(t, msg, string(data))
+		})
+	}
+}
+
 func TestDecompressUnit(t *testing.T) {
 	const msg = "hello, patron!"
 
@@ -242,8 +343,9 @@ func TestDecompressUnit(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, w.Close())
 
-		rc, err := decompress("gzip", io.NopCloser(&b))
+		rc, decompressed, err := decompress("gzip", io.NopCloser(&b))
 		require.NoError(t, err)
+		assert.True(t, decompressed)
 		data, err := io.ReadAll(rc)
 		require.NoError(t, err)
 		assert.Equal(t, msg, string(data))
@@ -251,14 +353,16 @@ func TestDecompressUnit(t *testing.T) {
 	})
 
 	t.Run("gzip invalid data", func(t *testing.T) {
-		rc, err := decompress("gzip", io.NopCloser(strings.NewReader("not gzip")))
+		rc, decompressed, err := decompress("gzip", io.NopCloser(strings.NewReader("not gzip")))
 		require.Error(t, err)
+		assert.False(t, decompressed)
 		assert.Nil(t, rc)
 	})
 
 	t.Run("unknown encoding passthrough", func(t *testing.T) {
-		rc, err := decompress("br", io.NopCloser(strings.NewReader(msg)))
+		rc, decompressed, err := decompress("br", io.NopCloser(strings.NewReader(msg)))
 		require.NoError(t, err)
+		assert.False(t, decompressed)
 		data, err := io.ReadAll(rc)
 		require.NoError(t, err)
 		assert.Equal(t, msg, string(data))

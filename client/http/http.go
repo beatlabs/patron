@@ -56,9 +56,16 @@ func (tc *TracedClient) Do(req *http.Request) (*http.Response, error) {
 	}
 
 	if hdr := rsp.Header.Get(encoding.ContentEncodingHeader); hdr != "" {
-		rsp.Body, err = decompress(hdr, rsp.Body)
+		var decompressed bool
+		rsp.Body, decompressed, err = decompress(hdr, rsp.Body)
 		if err != nil {
 			return nil, err
+		}
+		if decompressed {
+			rsp.Header.Del(encoding.ContentEncodingHeader)
+			rsp.Header.Del(encoding.ContentLengthHeader)
+			rsp.ContentLength = -1
+			rsp.Uncompressed = true
 		}
 	}
 
@@ -70,11 +77,19 @@ func (tc *TracedClient) do(req *http.Request) (*http.Response, error) {
 		return tc.cl.Do(req)
 	}
 
+	var capturedRsp *http.Response
 	r, err := tc.cb.Execute(req.Context(), func() (any, error) {
-		return tc.cl.Do(req) // nolint:bodyclose
+		rsp, doErr := tc.cl.Do(req) // nolint:bodyclose
+		if doErr != nil && rsp != nil {
+			if rsp.Body != nil {
+				_ = rsp.Body.Close()
+			}
+			capturedRsp = rsp
+		}
+		return rsp, doErr
 	})
 	if err != nil {
-		return nil, err
+		return capturedRsp, err
 	}
 
 	rsp, ok := r.(*http.Response)
@@ -102,19 +117,19 @@ func (j *joinedReadCloser) Close() error {
 	return errors.Join(j.decompressor.Close(), j.body.Close())
 }
 
-func decompress(hdr string, body io.ReadCloser) (io.ReadCloser, error) {
+func decompress(hdr string, body io.ReadCloser) (io.ReadCloser, bool, error) {
 	switch hdr {
 	case encodingGzip:
 		gr, err := gzip.NewReader(body)
 		if err != nil {
 			_ = body.Close()
-			return nil, err
+			return nil, false, err
 		}
-		return &joinedReadCloser{Reader: gr, decompressor: gr, body: body}, nil
+		return &joinedReadCloser{Reader: gr, decompressor: gr, body: body}, true, nil
 	case encodingDeflate:
 		fr := flate.NewReader(body)
-		return &joinedReadCloser{Reader: fr, decompressor: fr, body: body}, nil
+		return &joinedReadCloser{Reader: fr, decompressor: fr, body: body}, true, nil
 	default:
-		return body, nil
+		return body, false, nil
 	}
 }

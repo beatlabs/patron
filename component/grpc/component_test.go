@@ -252,6 +252,13 @@ func TestComponent_Run_Stream(t *testing.T) {
 func TestWithShutdownTimeout(t *testing.T) {
 	t.Parallel()
 
+	t.Run("default timeout", func(t *testing.T) {
+		t.Parallel()
+		cmp, err := New(60001)
+		require.NoError(t, err)
+		assert.Equal(t, defaultShutdownTimeout, cmp.shutdownTimeout)
+	})
+
 	t.Run("valid timeout", func(t *testing.T) {
 		t.Parallel()
 		cmp, err := New(60001, WithShutdownTimeout(5*time.Second))
@@ -259,9 +266,16 @@ func TestWithShutdownTimeout(t *testing.T) {
 		assert.Equal(t, 5*time.Second, cmp.shutdownTimeout)
 	})
 
-	t.Run("invalid timeout", func(t *testing.T) {
+	t.Run("zero timeout", func(t *testing.T) {
 		t.Parallel()
 		cmp, err := New(60001, WithShutdownTimeout(0))
+		require.EqualError(t, err, "shutdown timeout should be a positive number")
+		assert.Nil(t, cmp)
+	})
+
+	t.Run("negative timeout", func(t *testing.T) {
+		t.Parallel()
+		cmp, err := New(60001, WithShutdownTimeout(-1*time.Second))
 		require.EqualError(t, err, "shutdown timeout should be a positive number")
 		assert.Nil(t, cmp)
 	})
@@ -301,7 +315,7 @@ func TestComponent_Run_ShutdownTimeoutForcesStop(t *testing.T) {
 	streamCtx, streamCancel := context.WithCancel(context.Background())
 	defer streamCancel()
 
-	_, err = client.SayHelloStream(streamCtx, &examples.HelloRequest{FirstName: "hang"})
+	stream, err := client.SayHelloStream(streamCtx, &examples.HelloRequest{FirstName: "hang"})
 	require.NoError(t, err)
 
 	select {
@@ -310,14 +324,19 @@ func TestComponent_Run_ShutdownTimeoutForcesStop(t *testing.T) {
 		t.Fatal("timed out waiting for stream handler to start")
 	}
 
+	cancelAt := time.Now()
 	cancel()
 
 	select {
 	case err := <-runDone:
 		require.NoError(t, err)
+		assert.GreaterOrEqual(t, time.Since(cancelAt), 40*time.Millisecond)
 	case <-time.After(2 * time.Second):
 		t.Fatal("gRPC Run did not exit after shutdown timeout")
 	}
+
+	_, err = stream.Recv()
+	require.Error(t, err)
 }
 
 type server struct {

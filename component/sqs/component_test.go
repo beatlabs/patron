@@ -14,10 +14,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/beatlabs/patron/correlation"
 	"github.com/beatlabs/patron/internal/test"
-	patronmetric "github.com/beatlabs/patron/observability/metric"
 	patrontrace "github.com/beatlabs/patron/observability/trace"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metricsdk "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	tracesdk "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -385,29 +385,38 @@ func TestCreateBatch_IsolatesMessageContextsAndSpans(t *testing.T) {
 
 func TestObserverMessageAge_UsesMilliseconds(t *testing.T) {
 	ctx := context.Background()
-	shutdown, collect := test.SetupMetrics(ctx, t)
-	defer shutdown()
+	reader := metricsdk.NewManualReader()
+	provider := metricsdk.NewMeterProvider(metricsdk.WithReader(reader))
+	t.Cleanup(func() {
+		require.NoError(t, provider.Shutdown(ctx))
+	})
 
-	// Re-bind gauge to test meter provider.
+	gauge, err := provider.Meter(packageName).Float64Gauge("sqs.message.age")
+	require.NoError(t, err)
+
+	// Swap only the local gauge without mutating the global OTel MeterProvider,
+	// so package-level delegating instruments remain unbound for integration tests.
 	origGauge := messageAgeGauge
+	messageAgeGauge = gauge
 	t.Cleanup(func() { messageAgeGauge = origGauge })
-	messageAgeGauge = patronmetric.Float64Gauge(packageName, "sqs.message.age", "SQS message age.", "s")
 
 	sent := time.Now().UTC().Add(-5 * time.Second).UnixMilli()
 	observerMessageAge(ctx, queueName, map[string]string{
 		sqsAttributeSentTimestamp: strconv.FormatInt(sent, 10),
 	})
 
-	rm := collect(1)
+	rm := &metricdata.ResourceMetrics{}
+	require.NoError(t, reader.Collect(ctx, rm))
+
 	var recorded float64
 	found := false
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {
 			if m.Name == "sqs.message.age" {
-				gauge, ok := m.Data.(metricdata.Gauge[float64])
+				g, ok := m.Data.(metricdata.Gauge[float64])
 				require.True(t, ok)
-				require.Len(t, gauge.DataPoints, 1)
-				recorded = gauge.DataPoints[0].Value
+				require.Len(t, g.DataPoints, 1)
+				recorded = g.DataPoints[0].Value
 				found = true
 			}
 		}

@@ -54,7 +54,7 @@ func WithVisibilityTimeout(visibilityTimeout int32) OptionFunc {
 // WithQueueStatsInterval sets the interval at which we retrieve AWS SQS stats.
 func WithQueueStatsInterval(interval time.Duration) OptionFunc {
 	return func(c *Component) error {
-		if interval == 0 {
+		if interval <= 0 {
 			return errors.New("sqsAPI stats interval should be a positive value")
 		}
 		c.stats.interval = interval

@@ -63,12 +63,13 @@ type statsConfig struct {
 
 // Component implementation of an async component.
 type Component struct {
-	queueCfg queueConfig
-	proc     ProcessorFunc
-	batchCfg batchConfig
-	statsCfg statsConfig
-	retryCfg retryConfig
-	cfg      amqp.Config
+	queueCfg    queueConfig
+	proc        ProcessorFunc
+	batchCfg    batchConfig
+	statsCfg    statsConfig
+	retryCfg    retryConfig
+	cfg         amqp.Config
+	subscribeFn func() (subscription, error)
 }
 
 // New creates a new component with support for functional configuration.
@@ -128,31 +129,59 @@ func New(url, queue string, proc ProcessorFunc, oo ...OptionFunc) (*Component, e
 // Run starts the consumer processing loop messages.
 func (c *Component) Run(ctx context.Context) error {
 	count := c.retryCfg.count
+	subscribe := c.subscribe
+	if c.subscribeFn != nil {
+		subscribe = c.subscribeFn
+	}
 
-	var err error
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		default:
+		}
 
-	for count > 0 {
-		sub, err := c.subscribe()
+		sub, err := subscribe()
 		if err != nil {
+			if count == 0 {
+				return err
+			}
 			slog.Warn("failed to subscribe to queue, reconnecting", log.ErrorAttr(err),
 				slog.Duration("retry", c.retryCfg.delay))
-			time.Sleep(c.retryCfg.delay)
+			if !waitRetry(ctx, c.retryCfg.delay) {
+				return nil
+			}
 			count--
 			continue
 		}
 		count = c.retryCfg.count
 
 		err = c.processLoop(ctx, sub)
+		closeSubscription(sub)
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			closeSubscription(sub)
 			return nil
 		}
+		if count == 0 {
+			return err
+		}
 		slog.Warn("process loop failure, reconnecting", log.ErrorAttr(err), slog.Duration("retry", c.retryCfg.delay))
-		time.Sleep(c.retryCfg.delay)
+		if !waitRetry(ctx, c.retryCfg.delay) {
+			return nil
+		}
 		count--
-		closeSubscription(sub)
 	}
-	return err
+}
+
+func waitRetry(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func closeSubscription(sub subscription) {
@@ -170,6 +199,16 @@ func (c *Component) processLoop(ctx context.Context, sub subscription) error {
 	defer tickerStats.Stop()
 
 	btc := &batch{messages: make([]Message, 0, c.batchCfg.count)}
+	defer func() {
+		if len(btc.messages) == 0 {
+			return
+		}
+		c.proc(ctx, btc)
+		for _, msg := range btc.messages {
+			msg.Span().End()
+		}
+		btc.reset()
+	}()
 
 	for {
 		select {
@@ -184,7 +223,6 @@ func (c *Component) processLoop(ctx context.Context, sub subscription) error {
 			observeReceivedMessageStats(ctx, c.queueCfg.queue, delivery.Timestamp)
 			c.processBatch(ctx, c.createMessage(ctx, delivery), btc)
 		case <-batchTimeout.C:
-			slog.Debug("batch timeout expired, sending batch")
 			c.sendBatch(ctx, btc)
 		case <-tickerStats.C:
 			err := c.stats(ctx, sub)
@@ -277,6 +315,10 @@ func (c *Component) processBatch(ctx context.Context, msg *message, btc *batch) 
 }
 
 func (c *Component) sendBatch(ctx context.Context, btc *batch) {
+	if len(btc.messages) == 0 {
+		return
+	}
+	slog.Debug("batch timeout expired, sending batch")
 	c.processAndResetBatch(ctx, btc)
 }
 

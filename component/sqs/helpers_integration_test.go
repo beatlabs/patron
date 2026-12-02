@@ -17,16 +17,16 @@ const (
 )
 
 func TestSQSHelpersIntegration(t *testing.T) {
-	t.Run("optional float attribute", func(t *testing.T) {
-		got, err := getOptionalAttributeFloat64(map[string]string{attributeKey: "  "}, attributeKey)
+	t.Run("float attribute", func(t *testing.T) {
+		got, err := getAttributeFloat64(map[string]string{attributeKey: "  "}, attributeKey)
 		require.NoError(t, err)
 		assert.InDelta(t, 0, got, 0)
 
-		got, err = getOptionalAttributeFloat64(map[string]string{attributeKey: "12.5"}, attributeKey)
+		got, err = getAttributeFloat64(map[string]string{attributeKey: "12.5"}, attributeKey)
 		require.NoError(t, err)
 		assert.InDelta(t, 12.5, got, 0)
 
-		_, err = getOptionalAttributeFloat64(map[string]string{attributeKey: "nope"}, attributeKey)
+		_, err = getAttributeFloat64(map[string]string{attributeKey: "nope"}, attributeKey)
 		require.ErrorContains(t, err, "could not convert nope to float64")
 	})
 

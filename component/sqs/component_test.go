@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -324,6 +325,39 @@ func TestComponent_Run_Error(t *testing.T) {
 	time.Sleep(1 * time.Second)
 	cnl()
 	wg.Wait()
+}
+
+func TestComponent_Run_WithRetriesZero(t *testing.T) {
+	t.Cleanup(func() { traceExporter.Reset() })
+
+	sp := stubProcessor{t: t}
+	receiveErr := errors.New("FAILED FETCH")
+	var attempts atomic.Int32
+
+	sqsAPI := &countingErrorSQSAPI{
+		receiveErr: receiveErr,
+		attempts:   &attempts,
+	}
+
+	cmp, err := New(componentName, queueName, sqsAPI, sp.process, WithRetries(0), WithRetryWait(10*time.Second))
+	require.NoError(t, err)
+
+	start := time.Now()
+	err = cmp.Run(context.Background())
+	require.ErrorIs(t, err, receiveErr)
+	assert.Equal(t, int32(1), attempts.Load())
+	assert.Less(t, time.Since(start), time.Second)
+}
+
+type countingErrorSQSAPI struct {
+	stubSQSAPI
+	receiveErr error
+	attempts   *atomic.Int32
+}
+
+func (s *countingErrorSQSAPI) ReceiveMessage(_ context.Context, _ *sqs.ReceiveMessageInput, _ ...func(*sqs.Options)) (*sqs.ReceiveMessageOutput, error) {
+	s.attempts.Add(1)
+	return nil, s.receiveErr
 }
 
 type stubProcessor struct {

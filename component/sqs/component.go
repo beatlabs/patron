@@ -197,18 +197,20 @@ func (c *Component) consume(ctx context.Context, chErr chan error) {
 			},
 		})
 		if err != nil {
+			if retries == 0 {
+				chErr <- err
+				return
+			}
 			logger.Error("failed to receive messages, sleeping", log.ErrorAttr(err), slog.Duration("wait", c.retry.wait))
+			timer := time.NewTimer(c.retry.wait)
 			select {
-			case <-time.After(c.retry.wait):
+			case <-timer.C:
 			case <-ctx.Done():
+				timer.Stop()
 				return
 			}
 			retries--
-			if retries > 0 {
-				continue
-			}
-			chErr <- err
-			return
+			continue
 		}
 		retries = c.retry.count
 
@@ -283,19 +285,13 @@ func (c *Component) report(ctx context.Context, sqsAPI API, queueURL string) err
 
 	size, err = getAttributeFloat64(rsp.Attributes, sqsAttributeApproximateNumberOfMessagesDelayed)
 	if err != nil {
-		size, err = getOptionalAttributeFloat64(rsp.Attributes, sqsAttributeApproximateNumberOfMessagesDelayed)
-		if err != nil {
-			return err
-		}
+		return err
 	}
 	observeQueueSize(ctx, c.queue.name, "delayed", size)
 
 	size, err = getAttributeFloat64(rsp.Attributes, sqsAttributeApproximateNumberOfMessagesNotVisible)
 	if err != nil {
-		size, err = getOptionalAttributeFloat64(rsp.Attributes, sqsAttributeApproximateNumberOfMessagesNotVisible)
-		if err != nil {
-			return err
-		}
+		return err
 	}
 	observeQueueSize(ctx, c.queue.name, "invisible", size)
 	return nil
@@ -306,18 +302,6 @@ func getAttributeFloat64(attr map[string]string, key string) (float64, error) {
 	if valueString == "" {
 		// Some local AWS emulators omit queue attribute values when the count is zero.
 		// Stats reporting is best effort, so treat missing values as zero instead of failing the entire report tick.
-		return 0.0, nil
-	}
-	value, err := strconv.ParseFloat(valueString, 64)
-	if err != nil {
-		return 0.0, fmt.Errorf("could not convert %s to float64: %w", valueString, err)
-	}
-	return value, nil
-}
-
-func getOptionalAttributeFloat64(attr map[string]string, key string) (float64, error) {
-	valueString := attr[key]
-	if len(strings.TrimSpace(valueString)) == 0 {
 		return 0.0, nil
 	}
 	value, err := strconv.ParseFloat(valueString, 64)

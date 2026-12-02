@@ -249,6 +249,96 @@ func TestComponent_Run_Stream(t *testing.T) {
 	<-chDone
 }
 
+func TestWithShutdownTimeout(t *testing.T) {
+	t.Parallel()
+
+	t.Run("default timeout", func(t *testing.T) {
+		t.Parallel()
+		cmp, err := New(60001)
+		require.NoError(t, err)
+		assert.Equal(t, defaultShutdownTimeout, cmp.shutdownTimeout)
+	})
+
+	t.Run("valid timeout", func(t *testing.T) {
+		t.Parallel()
+		cmp, err := New(60001, WithShutdownTimeout(5*time.Second))
+		require.NoError(t, err)
+		assert.Equal(t, 5*time.Second, cmp.shutdownTimeout)
+	})
+
+	t.Run("zero timeout", func(t *testing.T) {
+		t.Parallel()
+		cmp, err := New(60001, WithShutdownTimeout(0))
+		require.EqualError(t, err, "shutdown timeout should be a positive number")
+		assert.Nil(t, cmp)
+	})
+
+	t.Run("negative timeout", func(t *testing.T) {
+		t.Parallel()
+		cmp, err := New(60001, WithShutdownTimeout(-1*time.Second))
+		require.EqualError(t, err, "shutdown timeout should be a positive number")
+		assert.Nil(t, cmp)
+	})
+}
+
+type blockingStreamServer struct {
+	examples.UnimplementedGreeterServer
+	started chan struct{}
+}
+
+func (s *blockingStreamServer) SayHelloStream(_ *examples.HelloRequest, srv examples.Greeter_SayHelloStreamServer) error {
+	close(s.started)
+	<-srv.Context().Done()
+	return srv.Context().Err()
+}
+
+func TestComponent_Run_ShutdownTimeoutForcesStop(t *testing.T) {
+	t.Cleanup(func() { traceExporter.Reset() })
+
+	cmp, err := New(60002, WithShutdownTimeout(50*time.Millisecond))
+	require.NoError(t, err)
+
+	started := make(chan struct{})
+	examples.RegisterGreeterServer(cmp.Server(), &blockingStreamServer{started: started})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- cmp.Run(ctx)
+	}()
+
+	conn, err := grpc.NewClient("localhost:60002", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+
+	client := examples.NewGreeterClient(conn)
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+
+	stream, err := client.SayHelloStream(streamCtx, &examples.HelloRequest{FirstName: "hang"})
+	require.NoError(t, err)
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stream handler to start")
+	}
+
+	cancelAt := time.Now()
+	cancel()
+
+	select {
+	case err := <-runDone:
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, time.Since(cancelAt), 40*time.Millisecond)
+	case <-time.After(2 * time.Second):
+		t.Fatal("gRPC Run did not exit after shutdown timeout")
+	}
+
+	_, err = stream.Recv()
+	require.Error(t, err)
+}
+
 type server struct {
 	examples.UnimplementedGreeterServer
 }

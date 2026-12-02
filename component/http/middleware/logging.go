@@ -18,6 +18,10 @@ type StatusCodeLoggerHandler struct {
 	codes []statusCode
 }
 
+func (s StatusCodeLoggerHandler) hasCodes() bool {
+	return len(s.codes) > 0
+}
+
 func (s StatusCodeLoggerHandler) shouldLog(statusCode int) bool {
 	for _, code := range s.codes {
 		if code.isRange() {

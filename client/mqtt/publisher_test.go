@@ -7,9 +7,13 @@ import (
 	"time"
 
 	"github.com/beatlabs/patron/correlation"
+	patrontrace "github.com/beatlabs/patron/observability/trace"
+	"github.com/eclipse/paho.golang/autopaho"
 	"github.com/eclipse/paho.golang/paho"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func TestDefaultConfig(t *testing.T) {
@@ -288,4 +292,49 @@ func TestPublisher_Disconnect(t *testing.T) {
 		assert.NotNil(t, pub)
 		_ = ctx
 	})
+}
+
+func TestPublisher_Publish_NilMessage(t *testing.T) {
+	t.Parallel()
+
+	p := &Publisher{}
+	rsp, err := p.Publish(context.Background(), nil)
+	assert.Nil(t, rsp)
+	require.EqualError(t, err, "publish message is nil")
+}
+
+func TestPublisher_Publish_AwaitConnectionErrorSetsSpanError(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := patrontrace.Setup("test", nil, exporter)
+	t.Cleanup(func() {
+		_ = tp.Shutdown(context.Background())
+	})
+
+	u, err := url.Parse("tcp://127.0.0.1:1")
+	require.NoError(t, err)
+	cfg, err := DefaultConfig([]*url.URL{u}, "test-client")
+	require.NoError(t, err)
+
+	connCtx, connCancel := context.WithCancel(context.Background())
+	defer connCancel()
+
+	cm, err := autopaho.NewConnection(connCtx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		connCancel()
+		<-cm.Done()
+	})
+
+	p := &Publisher{cm: cm}
+	pubCtx, pubCancel := context.WithCancel(context.Background())
+	pubCancel()
+
+	rsp, err := p.Publish(pubCtx, &paho.Publish{Topic: mqttTestTopic})
+	assert.Nil(t, rsp)
+	require.ErrorContains(t, err, "connection is not up")
+
+	require.NoError(t, tp.ForceFlush(context.Background()))
+	spans := exporter.GetSpans()
+	require.Len(t, spans, 1)
+	assert.Equal(t, codes.Error, spans[0].Status.Code)
 }

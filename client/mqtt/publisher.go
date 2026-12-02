@@ -72,6 +72,10 @@ func New(ctx context.Context, cfg autopaho.ClientConfig) (*Publisher, error) {
 
 // Publish provides a instrumented publishing of a message.
 func (p *Publisher) Publish(ctx context.Context, pub *paho.Publish) (*paho.PublishResponse, error) {
+	if pub == nil {
+		return nil, errors.New("publish message is nil")
+	}
+
 	ctx, sp := patrontrace.StartSpan(ctx, "publish", trace.WithSpanKind(trace.SpanKindProducer),
 		trace.WithAttributes(attribute.String("topic", pub.Topic), observability.ClientAttribute("mqtt")),
 	)
@@ -81,6 +85,7 @@ func (p *Publisher) Publish(ctx context.Context, pub *paho.Publish) (*paho.Publi
 
 	err := p.cm.AwaitConnection(ctx)
 	if err != nil {
+		patrontrace.SetSpanError(sp, "publish", err)
 		observePublish(ctx, start, pub.Topic, err)
 		return nil, fmt.Errorf("connection is not up: %w", err)
 	}
@@ -89,6 +94,7 @@ func (p *Publisher) Publish(ctx context.Context, pub *paho.Publish) (*paho.Publi
 
 	rsp, err := p.cm.Publish(ctx, pub)
 	if err != nil {
+		patrontrace.SetSpanError(sp, "publish", err)
 		observePublish(ctx, start, pub.Topic, err)
 		return nil, fmt.Errorf("failed to publish message: %w", err)
 	}
@@ -103,8 +109,6 @@ func (p *Publisher) Disconnect(ctx context.Context) error {
 }
 
 func injectObservabilityHeaders(ctx context.Context, pub *paho.Publish) {
-	ensurePublishingProperties(pub)
-
 	ensurePublishingProperties(pub)
 	otel.GetTextMapPropagator().Inject(ctx, producerMessageCarrier{pub})
 

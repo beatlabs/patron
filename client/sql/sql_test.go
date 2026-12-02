@@ -8,9 +8,12 @@ import (
 	"testing"
 	"time"
 
+	patrontrace "github.com/beatlabs/patron/observability/trace"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.uber.org/goleak"
 )
 
@@ -643,4 +646,83 @@ func TestDBQueryRow_PreservesErrNoRows(t *testing.T) {
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, sql.ErrNoRows)
+}
+
+func TestQueryRow_RecordsSpanError(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := patrontrace.Setup("test", nil, exporter)
+	t.Cleanup(func() {
+		_ = tp.Shutdown(context.Background())
+	})
+
+	queryErr := errors.New("query row failed")
+	driverName := "failing-driver-query-row-span"
+	sql.Register(driverName, &failingDriver{
+		conn: &failingConn{
+			queryErr: queryErr,
+			stmt:     &failingStmt{queryErr: queryErr},
+			tx:       &failingTx{queryErr: queryErr},
+		},
+	})
+	stdDB, err := sql.Open(driverName, "")
+	require.NoError(t, err)
+	defer stdDB.Close()
+
+	db := FromDB(stdDB)
+	ctx := context.Background()
+
+	t.Run("DB.QueryRow", func(t *testing.T) {
+		exporter.Reset()
+		row := db.QueryRow(ctx, "SELECT 1")
+		require.ErrorIs(t, row.Err(), queryErr)
+		require.NoError(t, tp.ForceFlush(ctx))
+		spans := exporter.GetSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, codes.Error, spans[0].Status.Code)
+	})
+
+	t.Run("Conn.QueryRow", func(t *testing.T) {
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, conn.Close(ctx)) }()
+
+		require.NoError(t, tp.ForceFlush(ctx))
+		exporter.Reset()
+		row := conn.QueryRow(ctx, "SELECT 1")
+		require.ErrorIs(t, row.Err(), queryErr)
+		require.NoError(t, tp.ForceFlush(ctx))
+		spans := exporter.GetSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, codes.Error, spans[0].Status.Code)
+	})
+
+	t.Run("Stmt.QueryRow", func(t *testing.T) {
+		stmt, err := db.Prepare(ctx, "SELECT 1")
+		require.NoError(t, err)
+		defer func() { require.NoError(t, stmt.Close(ctx)) }()
+
+		require.NoError(t, tp.ForceFlush(ctx))
+		exporter.Reset()
+		row := stmt.QueryRow(ctx)
+		require.ErrorIs(t, row.Err(), queryErr)
+		require.NoError(t, tp.ForceFlush(ctx))
+		spans := exporter.GetSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, codes.Error, spans[0].Status.Code)
+	})
+
+	t.Run("Tx.QueryRow", func(t *testing.T) {
+		tx, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback(ctx) }()
+
+		require.NoError(t, tp.ForceFlush(ctx))
+		exporter.Reset()
+		row := tx.QueryRow(ctx, "SELECT 1")
+		require.ErrorIs(t, row.Err(), queryErr)
+		require.NoError(t, tp.ForceFlush(ctx))
+		spans := exporter.GetSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, codes.Error, spans[0].Status.Code)
+	})
 }

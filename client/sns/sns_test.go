@@ -2,10 +2,12 @@ package sns
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
+	"github.com/aws/smithy-go/middleware"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -159,4 +161,27 @@ func TestNewFromConfig_WithRetryConfig(t *testing.T) {
 		assert.NotNil(t, client.Options())
 		// The retry configuration is part of the client options
 	})
+}
+
+func TestNewFromConfig_DoesNotMutateSharedAPIOptions(t *testing.T) {
+	t.Parallel()
+
+	sharedOpts := make([]func(*middleware.Stack) error, 0, 8)
+	cfg := aws.Config{
+		Region:     region,
+		APIOptions: sharedOpts,
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cl := NewFromConfig(cfg)
+			assert.NotNil(t, cl)
+		}()
+	}
+	wg.Wait()
+
+	assert.Empty(t, cfg.APIOptions)
 }

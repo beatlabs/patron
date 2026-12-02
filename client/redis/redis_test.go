@@ -1,8 +1,10 @@
 package redis
 
 import (
+	"errors"
 	"testing"
 
+	"github.com/redis/go-redis/extra/redisotel/v9"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -115,4 +117,34 @@ func TestNew_WithMultipleAddresses(t *testing.T) {
 	// Clean up
 	err = client.Close()
 	require.NoError(t, err)
+}
+
+func TestNew_ClosesClientOnInstrumentationError(t *testing.T) {
+	t.Run("tracing instrumentation error", func(t *testing.T) {
+		origTracing := instrumentTracing
+		t.Cleanup(func() { instrumentTracing = origTracing })
+
+		expectedErr := errors.New("tracing setup failed")
+		instrumentTracing = func(_ redis.UniversalClient, _ ...redisotel.TracingOption) error {
+			return expectedErr
+		}
+
+		cl, err := New(&redis.Options{Addr: redisAddress})
+		assert.Nil(t, cl)
+		require.ErrorIs(t, err, expectedErr)
+	})
+
+	t.Run("metrics instrumentation error", func(t *testing.T) {
+		origMetrics := instrumentMetrics
+		t.Cleanup(func() { instrumentMetrics = origMetrics })
+
+		expectedErr := errors.New("metrics setup failed")
+		instrumentMetrics = func(_ redis.UniversalClient, _ ...redisotel.MetricsOption) error {
+			return expectedErr
+		}
+
+		cl, err := New(&redis.Options{Addr: redisAddress})
+		assert.Nil(t, cl)
+		require.ErrorIs(t, err, expectedErr)
+	})
 }

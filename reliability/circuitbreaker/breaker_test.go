@@ -434,10 +434,20 @@ func TestCircuitBreaker_HalfOpenCapsConcurrentProbes(t *testing.T) {
 
 			var (
 				wg            sync.WaitGroup
+				releaseOnce   sync.Once
 				active        atomic.Uint64
 				maxConcurrent atomic.Uint64
 				invocations   atomic.Uint64
 			)
+			unblock := func() {
+				releaseOnce.Do(func() {
+					close(release)
+				})
+			}
+			defer func() {
+				unblock()
+				wg.Wait()
+			}()
 
 			for range tt.callers {
 				wg.Add(1)
@@ -466,15 +476,26 @@ func TestCircuitBreaker_HalfOpenCapsConcurrentProbes(t *testing.T) {
 
 			close(start)
 
+			timeout := time.NewTimer(5 * time.Second)
+			defer timeout.Stop()
+
 			// Wait for the allowed probes to enter and all excess callers to be rejected.
 			for range tt.maxProbes {
-				<-entered
+				select {
+				case <-entered:
+				case <-timeout.C:
+					require.FailNow(t, "timed out waiting for allowed half-open probes to enter")
+				}
 			}
 			for range tt.callers - tt.maxProbes {
-				<-rejected
+				select {
+				case <-rejected:
+				case <-timeout.C:
+					require.FailNow(t, "timed out waiting for excess half-open callers to be rejected")
+				}
 			}
 
-			close(release)
+			unblock()
 			wg.Wait()
 
 			assert.Equal(t, uint64(tt.maxProbes), invocations.Load())
@@ -485,32 +506,134 @@ func TestCircuitBreaker_HalfOpenCapsConcurrentProbes(t *testing.T) {
 	}
 }
 
-func TestCircuitBreaker_HalfOpenPanicReleasesProbeSlot(t *testing.T) {
+func TestCircuitBreaker_ZeroSettingRecovers(t *testing.T) {
+	t.Parallel()
+
+	cb, err := New(circuitBreakerName, Setting{})
+	require.NoError(t, err)
+
+	_, err = cb.Execute(context.Background(), testFailureAction)
+	require.EqualError(t, err, "test error")
+	assert.Equal(t, opened, cb.status)
+
+	_, err = cb.Execute(context.Background(), testSuccessAction)
+	require.NoError(t, err)
+	assert.True(t, cb.isClosed())
+	assert.Equal(t, uint(0), cb.inFlight)
+}
+
+func TestCircuitBreaker_StaleClosedSuccessDoesNotCloseHalfOpen(t *testing.T) {
 	t.Parallel()
 
 	cb, err := New(circuitBreakerName, Setting{
 		FailureThreshold:           1,
-		RetryTimeout:               time.Second,
+		RetryTimeout:               10 * time.Millisecond,
 		RetrySuccessThreshold:      1,
 		MaxRetryExecutionThreshold: 1,
 	})
 	require.NoError(t, err)
 
-	cb.status = opened
-	cb.nextRetry = time.Now().Add(-time.Second).UnixNano()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
 
-	assert.Panics(t, func() {
-		_, _ = cb.Execute(context.Background(), func() (any, error) {
-			panic("boom")
+	go func() {
+		_, execErr := cb.Execute(context.Background(), func() (any, error) {
+			close(entered)
+			<-release
+			return circuitBreakerName, nil
 		})
-	})
+		done <- execErr
+	}()
 
-	assert.Equal(t, uint(0), cb.inFlight)
+	<-entered
+
+	// Open the breaker while the slow closed-state call is still in flight.
+	_, err = cb.Execute(context.Background(), testFailureAction)
+	require.EqualError(t, err, "test error")
+	assert.True(t, cb.isOpen())
+
+	// Wait until the breaker transitions into half-open.
+	require.Eventually(t, cb.isHalfOpen, time.Second, time.Millisecond)
+
+	// Completing the stale closed-state success must not close the half-open breaker.
+	close(release)
+	require.NoError(t, <-done)
+
 	assert.True(t, cb.isHalfOpen())
+	assert.Equal(t, uint(0), cb.retries)
+	assert.Equal(t, uint(0), cb.executions)
 
+	// A genuine half-open recovery probe closes the breaker.
 	_, err = cb.Execute(context.Background(), testSuccessAction)
 	require.NoError(t, err)
 	assert.True(t, cb.isClosed())
+}
+
+func TestCircuitBreaker_HalfOpenPanicChargesAttemptBudget(t *testing.T) {
+	t.Parallel()
+
+	t.Run("single attempt budget reopens", func(t *testing.T) {
+		t.Parallel()
+
+		cb, err := New(circuitBreakerName, Setting{
+			FailureThreshold:           1,
+			RetryTimeout:               time.Second,
+			RetrySuccessThreshold:      1,
+			MaxRetryExecutionThreshold: 1,
+		})
+		require.NoError(t, err)
+
+		cb.status = opened
+		cb.nextRetry = time.Now().Add(-time.Second).UnixNano()
+
+		assert.Panics(t, func() {
+			_, _ = cb.Execute(context.Background(), func() (any, error) {
+				panic("boom")
+			})
+		})
+
+		assert.Equal(t, uint(0), cb.inFlight)
+		assert.True(t, cb.isOpen())
+
+		called := false
+		_, err = cb.Execute(context.Background(), func() (any, error) {
+			called = true
+			return circuitBreakerName, nil
+		})
+		require.ErrorIs(t, err, errOpen)
+		assert.False(t, called)
+	})
+
+	t.Run("multi attempt budget consumes one attempt", func(t *testing.T) {
+		t.Parallel()
+
+		cb, err := New(circuitBreakerName, Setting{
+			FailureThreshold:           1,
+			RetryTimeout:               time.Second,
+			RetrySuccessThreshold:      1,
+			MaxRetryExecutionThreshold: 2,
+		})
+		require.NoError(t, err)
+
+		cb.status = opened
+		cb.nextRetry = time.Now().Add(-time.Second).UnixNano()
+
+		assert.Panics(t, func() {
+			_, _ = cb.Execute(context.Background(), func() (any, error) {
+				panic("boom")
+			})
+		})
+
+		assert.Equal(t, uint(0), cb.inFlight)
+		assert.Equal(t, uint(1), cb.executions)
+		assert.Equal(t, uint(1), cb.failures)
+		assert.True(t, cb.isHalfOpen())
+
+		_, err = cb.Execute(context.Background(), testSuccessAction)
+		require.NoError(t, err)
+		assert.True(t, cb.isClosed())
+	})
 }
 
 func BenchmarkCircuitBreaker_Execute(b *testing.B) {

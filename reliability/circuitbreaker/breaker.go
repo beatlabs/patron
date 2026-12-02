@@ -13,7 +13,8 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
-// OpenError definition for the open state.
+// OpenError is returned when the circuit is open or when the half-open probe
+// budget is already in flight or exhausted.
 type OpenError struct{}
 
 func (oe OpenError) Error() string {
@@ -59,9 +60,9 @@ type Setting struct {
 	FailureThreshold uint
 	// RetryTimeout after which we set the state to half-open and allow a retry.
 	RetryTimeout time.Duration
-	// RetrySuccessThreshold which returns the state to open.
+	// RetrySuccessThreshold is the number of successful half-open executions required to close the circuit.
 	RetrySuccessThreshold uint
-	// MaxRetryExecutionThreshold which defines how many tries are allowed when the status is half-open.
+	// MaxRetryExecutionThreshold defines how many executions are allowed when the status is half-open (minimum effective value of 1).
 	MaxRetryExecutionThreshold uint
 }
 
@@ -124,11 +125,16 @@ func (cb *CircuitBreaker) isClosed() bool {
 	return cb.status == closed
 }
 
+func (cb *CircuitBreaker) maxRetryExecutions() uint {
+	return max(cb.set.MaxRetryExecutionThreshold, 1)
+}
+
 func (cb *CircuitBreaker) allow() (bool, bool, uint64) {
 	cb.RLock()
 	if cb.status == closed {
+		gen := cb.generation
 		cb.RUnlock()
-		return true, false, 0
+		return true, false, gen
 	}
 	if cb.nextRetry > time.Now().UnixNano() {
 		cb.RUnlock()
@@ -139,27 +145,38 @@ func (cb *CircuitBreaker) allow() (bool, bool, uint64) {
 	cb.Lock()
 	defer cb.Unlock()
 	if cb.status == closed {
-		return true, false, 0
+		return true, false, cb.generation
 	}
 	if cb.nextRetry > time.Now().UnixNano() {
 		return false, false, 0
 	}
-	if cb.executions+cb.inFlight >= cb.set.MaxRetryExecutionThreshold {
+	if cb.executions+cb.inFlight >= cb.maxRetryExecutions() {
 		return false, false, 0
 	}
 	cb.inFlight++
 	return true, true, cb.generation
 }
 
-func (cb *CircuitBreaker) releaseHalfOpen(gen uint64) {
+func (cb *CircuitBreaker) complete(ctx context.Context, halfOpen bool, gen uint64, succeeded bool) {
 	cb.Lock()
 	defer cb.Unlock()
-	if cb.generation == gen && cb.inFlight > 0 {
+	if cb.generation != gen {
+		return
+	}
+	if halfOpen && cb.inFlight > 0 {
 		cb.inFlight--
 	}
+	if succeeded {
+		cb.incSuccessLocked(ctx)
+		return
+	}
+	cb.incFailureLocked(ctx)
 }
 
-// Execute the provided action.
+// Execute runs the provided action through the circuit breaker.
+// It returns *OpenError without invoking act when the circuit is open or when
+// the half-open probe budget (at least 1, up to MaxRetryExecutionThreshold) is
+// already in flight or exhausted.
 func (cb *CircuitBreaker) Execute(ctx context.Context, act Action) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -170,50 +187,23 @@ func (cb *CircuitBreaker) Execute(ctx context.Context, act Action) (any, error) 
 		return nil, errOpen
 	}
 
-	if halfOpen {
-		completed := false
-		defer func() {
-			if !completed {
-				cb.releaseHalfOpen(gen)
-			}
-		}()
-
-		resp, err := act()
-		completed = true
-		if err != nil {
-			cb.incFailureHalfOpen(ctx, gen)
-			return nil, err
-		}
-		cb.incSuccessHalfOpen(ctx, gen)
-
-		return resp, err
-	}
+	succeeded := false
+	defer func() {
+		cb.complete(ctx, halfOpen, gen, succeeded)
+	}()
 
 	resp, err := act()
 	if err != nil {
-		cb.incFailure(ctx)
 		return nil, err
 	}
-	cb.incSuccess(ctx)
+	succeeded = true
 
-	return resp, err
+	return resp, nil
 }
 
 func (cb *CircuitBreaker) incFailure(ctx context.Context) {
 	cb.Lock()
 	defer cb.Unlock()
-	cb.incFailureLocked(ctx)
-}
-
-func (cb *CircuitBreaker) incFailureHalfOpen(ctx context.Context, gen uint64) {
-	cb.Lock()
-	defer cb.Unlock()
-	if cb.generation != gen {
-		return
-	}
-	if cb.inFlight > 0 {
-		cb.inFlight--
-	}
 	cb.incFailureLocked(ctx)
 }
 
@@ -236,7 +226,7 @@ func (cb *CircuitBreaker) incFailureLocked(ctx context.Context) {
 	cb.failures++
 	cb.executions++
 
-	if cb.executions >= cb.set.MaxRetryExecutionThreshold {
+	if cb.executions >= cb.maxRetryExecutions() {
 		cb.transitionToOpen(ctx)
 	}
 }
@@ -244,18 +234,6 @@ func (cb *CircuitBreaker) incFailureLocked(ctx context.Context) {
 func (cb *CircuitBreaker) incSuccess(ctx context.Context) {
 	cb.Lock()
 	defer cb.Unlock()
-	cb.incSuccessLocked(ctx)
-}
-
-func (cb *CircuitBreaker) incSuccessHalfOpen(ctx context.Context, gen uint64) {
-	cb.Lock()
-	defer cb.Unlock()
-	if cb.generation != gen {
-		return
-	}
-	if cb.inFlight > 0 {
-		cb.inFlight--
-	}
 	cb.incSuccessLocked(ctx)
 }
 
@@ -275,7 +253,7 @@ func (cb *CircuitBreaker) incSuccessLocked(ctx context.Context) {
 		return
 	}
 
-	if cb.executions >= cb.set.MaxRetryExecutionThreshold {
+	if cb.executions >= cb.maxRetryExecutions() {
 		cb.transitionToOpen(ctx)
 	}
 }

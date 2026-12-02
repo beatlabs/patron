@@ -1,11 +1,16 @@
 package kafka
 
 import (
+	"context"
+	"errors"
+	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 const optionSuccessCase = "success"
@@ -128,9 +133,13 @@ func TestBatchTimeout(t *testing.T) {
 		optionSuccessCase: {
 			args: args{batchTimeout: 5 * time.Second},
 		},
+		"zero batch timeout": {
+			args:        args{batchTimeout: 0},
+			expectedErr: "batch timeout should be greater than zero",
+		},
 		"negative batch timeout": {
 			args:        args{batchTimeout: -1 * time.Second},
-			expectedErr: "batch timeout should greater than or equal to zero",
+			expectedErr: "batch timeout should be greater than zero",
 		},
 	}
 	for name, tt := range tests {
@@ -195,4 +204,32 @@ func TestManualCommit(t *testing.T) {
 	err := WithManualCommit()(c)
 	require.NoError(t, err)
 	assert.True(t, c.manualCommit)
+}
+
+func TestWithCheckTopic_UsesComponentOptsAndTimeout(t *testing.T) {
+	t.Parallel()
+
+	var dialCalled atomic.Bool
+	var hadDeadline atomic.Bool
+	dialErr := errors.New("custom dial failure")
+
+	c := &Component{
+		brokers: []string{"127.0.0.1:19092"},
+		topics:  []string{"test-topic"},
+		opts: []kgo.Opt{
+			kgo.Dialer(func(ctx context.Context, _, _ string) (net.Conn, error) {
+				dialCalled.Store(true)
+				if _, ok := ctx.Deadline(); ok {
+					hadDeadline.Store(true)
+				}
+				return nil, dialErr
+			}),
+			kgo.RequestRetries(0),
+		},
+	}
+
+	err := WithCheckTopic()(c)
+	require.Error(t, err)
+	assert.True(t, dialCalled.Load(), "WithCheckTopic should include component kgo options")
+	assert.True(t, hadDeadline.Load(), "WithCheckTopic should use a timeout context")
 }

@@ -287,7 +287,11 @@ func TestResponseWriterPayloadCapture(t *testing.T) {
 		n, err := rw.Write(largeBody)
 		require.NoError(t, err)
 		assert.Equal(t, len(largeBody), n)
-		assert.Equal(t, len(largeBody), rc.Body.Len())
+		// Second write after buffer is already full must still pass through without growing payload.
+		n2, err := rw.Write([]byte("more"))
+		require.NoError(t, err)
+		assert.Equal(t, 4, n2)
+		assert.Equal(t, len(largeBody)+4, rc.Body.Len())
 		assert.Equal(t, maxResponsePayloadBytes, rw.responsePayload.Len())
 	})
 }
@@ -588,6 +592,41 @@ func TestNewCompressionMiddleware_HEADAndEmptyBody(t *testing.T) {
 		assert.Equal(t, []string{"Origin", encoding.AcceptEncodingHeader}, rc.Header().Values("Vary"))
 	})
 
+	t.Run("does not duplicate Accept-Encoding when already present in Vary", func(t *testing.T) {
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Vary", "Origin, accept-encoding")
+			_, _ = w.Write([]byte("hello"))
+		})
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/vary-dup", nil)
+		require.NoError(t, err)
+		req.Header.Set("Accept-Encoding", gzipHeader)
+
+		rc := httptest.NewRecorder()
+		cm(handler).ServeHTTP(rc, req)
+
+		assert.Equal(t, []string{"Origin, accept-encoding"}, rc.Header().Values("Vary"))
+	})
+
+	t.Run("ignores duplicate WriteHeader calls and falls back on invalid compression level", func(t *testing.T) {
+		for _, enc := range []string{gzipHeader, deflateHeader} {
+			rc := httptest.NewRecorder()
+			dw := &dynamicCompressionResponseWriter{
+				ResponseWriter: rc,
+				Encoding:       enc,
+				deflateLevel:   99,
+			}
+			dw.WriteHeader(http.StatusCreated)
+			dw.WriteHeader(http.StatusBadRequest)
+			_, err := dw.Write([]byte("plain"))
+			require.NoError(t, err)
+			require.NoError(t, dw.Close())
+
+			assert.Equal(t, http.StatusCreated, rc.Code)
+			assert.Empty(t, rc.Header().Get("Content-Encoding"))
+			assert.Equal(t, "plain", rc.Body.String())
+		}
+	})
+
 	t.Run("gzip respects configured deflateLevel", func(t *testing.T) {
 		payload := []byte(strings.Repeat("patron compression level test payload ", 200))
 		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -648,6 +687,7 @@ func TestSelectEncoding(t *testing.T) {
 		{given: "*;q=0", expected: "", isErr: true, optionalName: "wildcard forbidden"},
 		{given: "br, *;q=0", expected: "", isErr: true, optionalName: "unsupported and wildcard forbidden"},
 		{given: "gzip, identity;q=0", expected: gzipHeader, optionalName: "gzip allowed even when identity forbidden"},
+		{given: "gzip, , deflate", expected: gzipHeader, optionalName: "empty entry ignored"},
 		{given: "whatever, *", expected: "*", optionalName: "whatever, but also a star"},
 
 		{given: "gzip, deflate", expected: gzipHeader},

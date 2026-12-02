@@ -40,18 +40,16 @@ type responseWriter struct {
 	statusHeaderWritten bool
 	capturePayload      bool
 	shouldCapture       func(int) bool
-	maxPayloadBytes     int
 	responsePayload     bytes.Buffer
 	writer              http.ResponseWriter
 }
 
 func newResponseWriter(w http.ResponseWriter, capturePayload bool, shouldCapture func(int) bool) *responseWriter {
 	return &responseWriter{
-		status:          -1,
-		writer:          w,
-		capturePayload:  capturePayload,
-		shouldCapture:   shouldCapture,
-		maxPayloadBytes: maxResponsePayloadBytes,
+		status:         -1,
+		writer:         w,
+		capturePayload: capturePayload,
+		shouldCapture:  shouldCapture,
 	}
 }
 
@@ -85,11 +83,7 @@ func (w *responseWriter) Write(d []byte) (int, error) {
 }
 
 func (w *responseWriter) writePayload(d []byte) {
-	if w.maxPayloadBytes <= 0 {
-		w.responsePayload.Write(d)
-		return
-	}
-	remaining := w.maxPayloadBytes - w.responsePayload.Len()
+	remaining := maxResponsePayloadBytes - w.responsePayload.Len()
 	if remaining <= 0 {
 		return
 	}
@@ -462,13 +456,6 @@ func (w *dynamicCompressionResponseWriter) WriteHeader(statusCode int) {
 func (w *dynamicCompressionResponseWriter) initWriter() {
 	if w.statusCode == 0 {
 		w.statusCode = http.StatusOK
-	}
-
-	if !bodyAllowedForStatus(w.statusCode) {
-		w.writer = w.ResponseWriter
-		w.headerWritten = true
-		w.ResponseWriter.WriteHeader(w.statusCode)
-		return
 	}
 
 	switch w.Encoding {

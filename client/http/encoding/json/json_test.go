@@ -46,6 +46,7 @@ func TestFromResponse(t *testing.T) {
 	}{
 		"success ":                            {args: args{contentType: stringPointer(json.Type), payload: buf}},
 		"success with charset":                {args: args{contentType: stringPointer(json.TypeCharset), payload: buf}},
+		"success with uppercase charset":      {args: args{contentType: stringPointer("application/json; charset=UTF-8"), payload: buf}},
 		"success with invalid content length": {args: args{contentType: stringPointer(json.Type), payload: buf}},
 		"failure, wrong content type":         {args: args{contentType: stringPointer("text/plain"), payload: buf}, expectedErr: "invalid content type provided: text/plain"},
 		"failure, empty content type":         {args: args{contentType: stringPointer(""), payload: buf}, expectedErr: "invalid content type provided: "},
@@ -96,6 +97,35 @@ func TestFromResponseErrors(t *testing.T) {
 		require.EqualError(t, err, "response content type header value is missing")
 	})
 
+	t.Run("nil response", func(t *testing.T) {
+		t.Parallel()
+
+		err := FromResponse(context.Background(), nil, &customer{})
+		require.EqualError(t, err, "response is nil")
+	})
+
+	t.Run("nil response body", func(t *testing.T) {
+		t.Parallel()
+
+		err := FromResponse(context.Background(), &http.Response{
+			Header: http.Header{encoding.ContentTypeHeader: []string{json.Type}},
+		}, &customer{})
+		require.EqualError(t, err, "response body is nil")
+	})
+
+	t.Run("closes body on invalid content type", func(t *testing.T) {
+		t.Parallel()
+
+		body := &trackingReadCloser{Reader: strings.NewReader("internal error")}
+		err := FromResponse(context.Background(), &http.Response{
+			StatusCode: http.StatusInternalServerError,
+			Header:     http.Header{encoding.ContentTypeHeader: []string{"text/plain"}},
+			Body:       body,
+		}, &customer{})
+		require.EqualError(t, err, "invalid content type provided: text/plain")
+		assert.True(t, body.closed)
+	})
+
 	t.Run("read body error", func(t *testing.T) {
 		t.Parallel()
 
@@ -118,5 +148,15 @@ func (failingReadCloser) Read(_ []byte) (int, error) {
 }
 
 func (failingReadCloser) Close() error {
+	return nil
+}
+
+type trackingReadCloser struct {
+	io.Reader
+	closed bool
+}
+
+func (t *trackingReadCloser) Close() error {
+	t.closed = true
 	return nil
 }

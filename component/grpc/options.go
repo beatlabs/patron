@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"errors"
+	"time"
 
 	"google.golang.org/grpc"
 )
@@ -25,6 +26,18 @@ func WithServerOptions(options ...grpc.ServerOption) OptionFunc {
 func WithReflection() OptionFunc {
 	return func(component *Component) error {
 		component.enableReflection = true
+		return nil
+	}
+}
+
+// WithShutdownTimeout sets the maximum duration to wait for GracefulStop before falling back to Stop.
+func WithShutdownTimeout(timeout time.Duration) OptionFunc {
+	return func(component *Component) error {
+		if timeout <= 0 {
+			return errors.New("shutdown timeout should be a positive number")
+		}
+
+		component.shutdownTimeout = timeout
 		return nil
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
@@ -14,21 +15,26 @@ import (
 	"google.golang.org/grpc/reflection"
 )
 
+const defaultShutdownTimeout = 30 * time.Second
+
 // Component hosts a gRPC server with health and optional reflection.
 type Component struct {
 	port             int
 	serverOptions    []grpc.ServerOption
 	enableReflection bool
+	shutdownTimeout  time.Duration
 	srv              *grpc.Server
 }
 
 // New creates a gRPC Component on the given port with functional options.
 func New(port int, options ...OptionFunc) (*Component, error) {
-	c := new(Component)
 	if port <= 0 || port > 65535 {
 		return nil, fmt.Errorf("port is invalid: %d", port)
 	}
-	c.port = port
+	c := &Component{
+		port:            port,
+		shutdownTimeout: defaultShutdownTimeout,
+	}
 
 	var err error
 
@@ -68,16 +74,39 @@ func (c *Component) Run(ctx context.Context) error {
 	}
 
 	stopCtx, stopCancel := context.WithCancel(context.Background())
-	defer stopCancel()
+	shutdownDone := make(chan struct{})
 
 	go func() {
+		defer close(shutdownDone)
 		select {
 		case <-ctx.Done():
-			c.srv.GracefulStop()
+			c.gracefulStop()
 		case <-stopCtx.Done():
 		}
 	}()
 
 	slog.Debug("gRPC component listening", slog.Int("port", c.port))
-	return c.srv.Serve(lis)
+	err = c.srv.Serve(lis)
+	stopCancel()
+	<-shutdownDone
+	return err
+}
+
+func (c *Component) gracefulStop() {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.srv.GracefulStop()
+	}()
+
+	timer := time.NewTimer(c.shutdownTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+	case <-timer.C:
+		slog.Warn("gRPC graceful stop timed out, forcing stop", slog.Duration("timeout", c.shutdownTimeout))
+		c.srv.Stop()
+		<-done
+	}
 }

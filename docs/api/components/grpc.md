@@ -41,6 +41,9 @@ cmp, err := patrongrpc.New(50051,
 
 // WithReflection: opt‑in to server reflection (useful in local/dev tools)
 cmp, err := patrongrpc.New(50051, patrongrpc.WithReflection())
+
+// WithShutdownTimeout: maximum duration to wait for GracefulStop before falling back to Stop (default: 30s)
+cmp, err := patrongrpc.New(50051, patrongrpc.WithShutdownTimeout(10*time.Second))
 ```
 
 Notes

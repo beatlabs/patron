@@ -312,11 +312,22 @@ func hasNoAgeConfig(minAge, maxFresh int64) bool {
 	return minAge == 0 && maxFresh == 0
 }
 
+// isCacheableStatusCode reports whether statusCode is heuristically cacheable
+// per RFC 9110 §15.1 (2xx/3xx subset). Zero is treated as http.StatusOK.
 func isCacheableStatusCode(statusCode int) bool {
-	if statusCode == 0 {
+	switch statusCode {
+	case 0,
+		http.StatusOK,
+		http.StatusNonAuthoritativeInfo,
+		http.StatusNoContent,
+		http.StatusPartialContent,
+		http.StatusMultipleChoices,
+		http.StatusMovedPermanently,
+		http.StatusPermanentRedirect:
 		return true
+	default:
+		return false
 	}
-	return statusCode >= http.StatusOK && statusCode < http.StatusBadRequest
 }
 
 func generateETag(key []byte, t int) string {

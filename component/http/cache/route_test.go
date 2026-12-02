@@ -178,32 +178,69 @@ func TestHandler_ErrorResponsesNotCached(t *testing.T) {
 	assert.Equal(t, 0, tc.setCount)
 }
 
-func TestHandler_CacheableStatusCodePreserved(t *testing.T) {
-	tc := newTestingCache()
-	tc.instant = func() int64 { return 1 }
+func TestHandler_StatusCodeCacheability(t *testing.T) {
 	origNow := NowSeconds
 	NowSeconds = func() int64 { return 1 }
 	t.Cleanup(func() { NowSeconds = origNow })
 
-	rc, errs := NewRouteCache(tc, Age{Min: time.Second, Max: 10 * time.Second})
-	require.Empty(t, errs)
-
-	calls := 0
-	hnd := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls++
-		w.WriteHeader(http.StatusCreated)
-		_, err := w.Write([]byte("created"))
-		assert.NoError(t, err)
-	})
-
-	for range 2 {
-		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/created", nil)
-		rec := httptest.NewRecorder()
-		require.NoError(t, Handler(rec, req, rc, hnd))
-		assert.Equal(t, http.StatusCreated, rec.Code)
-		assert.Equal(t, "created", rec.Body.String())
+	tests := []struct {
+		name       string
+		statusCode int
+		body       string
+		cacheable  bool
+	}{
+		{name: "200 OK", statusCode: http.StatusOK, body: "ok", cacheable: true},
+		{name: "203 Non-Authoritative Information", statusCode: http.StatusNonAuthoritativeInfo, body: "non-auth", cacheable: true},
+		{name: "204 No Content", statusCode: http.StatusNoContent, body: "", cacheable: true},
+		{name: "206 Partial Content", statusCode: http.StatusPartialContent, body: "part", cacheable: true},
+		{name: "300 Multiple Choices", statusCode: http.StatusMultipleChoices, body: "choices", cacheable: true},
+		{name: "301 Moved Permanently", statusCode: http.StatusMovedPermanently, body: "moved", cacheable: true},
+		{name: "308 Permanent Redirect", statusCode: http.StatusPermanentRedirect, body: "redirect", cacheable: true},
+		{name: "201 Created", statusCode: http.StatusCreated, body: "created", cacheable: false},
+		{name: "202 Accepted", statusCode: http.StatusAccepted, body: "accepted", cacheable: false},
+		{name: "302 Found", statusCode: http.StatusFound, body: "found", cacheable: false},
+		{name: "307 Temporary Redirect", statusCode: http.StatusTemporaryRedirect, body: "temp", cacheable: false},
+		{name: "404 Not Found", statusCode: http.StatusNotFound, body: "not found", cacheable: false},
+		{name: "500 Internal Server Error", statusCode: http.StatusInternalServerError, body: "error", cacheable: false},
 	}
-	assert.Equal(t, 1, calls)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tc := newTestingCache()
+			tc.instant = func() int64 { return 1 }
+			rc, errs := NewRouteCache(tc, Age{Min: time.Second, Max: 10 * time.Second})
+			require.Empty(t, errs)
+
+			calls := 0
+			hnd := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls++
+				w.WriteHeader(tt.statusCode)
+				if tt.body != "" {
+					_, err := w.Write([]byte(tt.body))
+					assert.NoError(t, err)
+				}
+			})
+
+			for range 2 {
+				req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/status", nil)
+				rec := httptest.NewRecorder()
+				require.NoError(t, Handler(rec, req, rc, hnd))
+				assert.Equal(t, tt.statusCode, rec.Code)
+				assert.Equal(t, tt.body, rec.Body.String())
+				if !tt.cacheable {
+					assert.Empty(t, rec.Header().Get(HeaderCacheControl))
+				}
+			}
+
+			if tt.cacheable {
+				assert.Equal(t, 1, calls)
+				assert.Equal(t, 1, tc.setCount)
+			} else {
+				assert.Equal(t, 2, calls)
+				assert.Equal(t, 0, tc.setCount)
+			}
+		})
+	}
 }
 
 func TestHandler_EmptyAndMultiValueHeaders(t *testing.T) {

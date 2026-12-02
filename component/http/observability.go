@@ -2,7 +2,6 @@ package http
 
 import (
 	"expvar"
-	"fmt"
 	"net/http"
 	"net/http/pprof"
 
@@ -31,25 +30,10 @@ func ProfilingRoutes(enableExpVar bool, middlewares ...patronhttp.Func) []*Route
 	routes = append(routes, routeFunc("GET /debug/pprof/threadcreate/", pprof.Handler("threadcreate").ServeHTTP))
 	routes = append(routes, routeFunc("GET /debug/pprof/mutex/", pprof.Handler("mutex").ServeHTTP))
 	if enableExpVar {
-		routes = append(routes, routeFunc("GET /debug/vars/", expVars))
+		routes = append(routes, routeFunc("GET /debug/vars/", expvar.Handler().ServeHTTP))
 	}
 
 	return routes
-}
-
-// Replicated from expvar.go as not public.
-func expVars(w http.ResponseWriter, _ *http.Request) {
-	first := true
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = fmt.Fprintf(w, "{\n")
-	expvar.Do(func(kv expvar.KeyValue) {
-		if !first {
-			_, _ = fmt.Fprintf(w, ",\n")
-		}
-		first = false
-		_, _ = fmt.Fprintf(w, "%q: %s", kv.Key, kv.Value)
-	})
-	_, _ = fmt.Fprintf(w, "\n}\n")
 }
 
 // LoggingRoutes returns a routes relates to logs.

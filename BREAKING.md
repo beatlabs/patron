@@ -8,6 +8,11 @@ Patron now requires Go 1.27 or newer. Upgrade your Go toolchain before updating 
 
 Go 1.27 uses the `encoding/json` v2 implementation behind the existing API, so exact JSON error text may differ. It may also produce different, interoperable gzip and DEFLATE bytes.
 
+### HTTP compression middleware RFC 9110 behavior and health check validation
+
+- `middleware.NewCompression` now follows RFC 9110 content negotiation: unsupported `Accept-Encoding` values (such as `br` or `zstd`) and `q=0` encodings (such as `gzip;q=0`) fall back to `identity` instead of returning `406 Not Acceptable` (unless `identity;q=0` or `*;q=0` explicitly forbids it). Empty-body responses and `HEAD` requests are no longer compressed or given a `Content-Encoding` header, and compressed responses now include `Vary: Accept-Encoding`.
+- `http.LivenessCheckRoute(nil)` and `http.ReadyCheckRoute(nil)` now return an error instead of panicking on request.
+
 ## v0.78.0
 
 ### Kafka client constructor uses functional options

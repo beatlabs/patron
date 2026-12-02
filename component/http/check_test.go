@@ -36,6 +36,12 @@ func Test_aliveCheckRoute(t *testing.T) {
 			require.Equal(t, tt.want, resp.Code)
 		})
 	}
+	t.Run("nil check func", func(t *testing.T) {
+		t.Parallel()
+		route, err := LivenessCheckRoute(nil)
+		require.EqualError(t, err, "alive check function is nil")
+		assert.Nil(t, route)
+	})
 }
 
 func Test_readyCheckRoute(t *testing.T) {
@@ -64,4 +70,11 @@ func Test_readyCheckRoute(t *testing.T) {
 			assert.Equal(t, tt.want, resp.Code)
 		})
 	}
+
+	t.Run("nil check func", func(t *testing.T) {
+		t.Parallel()
+		route, err := ReadyCheckRoute(nil)
+		require.EqualError(t, err, "ready check function is nil")
+		assert.Nil(t, route)
+	})
 }

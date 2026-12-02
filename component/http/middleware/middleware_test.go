@@ -1,15 +1,20 @@
 package middleware
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	httpcache "github.com/beatlabs/patron/component/http/cache"
 	"github.com/beatlabs/patron/correlation"
+	"github.com/beatlabs/patron/encoding"
 	"github.com/beatlabs/patron/observability/trace"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -19,7 +24,6 @@ import (
 
 const (
 	internalServerError     = "Internal Server Error\n"
-	testURL                 = "http://foo/bar"
 	middlewareEmptyTestCase = "empty"
 )
 
@@ -91,7 +95,7 @@ func TestMiddlewareChain(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			rc := httptest.NewRecorder()
-			rw := newResponseWriter(rc, true)
+			rw := newResponseWriter(rc, true, nil)
 			tt.args.next = Chain(tt.args.next, tt.args.mws...)
 			tt.args.next.ServeHTTP(rw, r)
 			assert.Equal(t, tt.expectedCode, rw.Status())
@@ -139,7 +143,7 @@ func TestMiddlewares(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			rc := httptest.NewRecorder()
-			rw := newResponseWriter(rc, true)
+			rw := newResponseWriter(rc, true, nil)
 			tt.args.next = Chain(tt.args.next, tt.args.mws...)
 			tt.args.next.ServeHTTP(rw, r)
 			assert.Equal(t, tt.expectedCode, rw.Status())
@@ -222,7 +226,7 @@ func TestSpanLogError(t *testing.T) {
 			defer exp.Reset()
 
 			rc := httptest.NewRecorder()
-			rw := newResponseWriter(rc, true)
+			rw := newResponseWriter(rc, true, nil)
 			tt.args.next = Chain(tt.args.next, tt.args.mws...)
 			tt.args.next.ServeHTTP(rw, r)
 			assert.Equal(t, tt.expectedCode, rw.Status())
@@ -238,7 +242,7 @@ func TestSpanLogError(t *testing.T) {
 
 func TestResponseWriter(t *testing.T) {
 	rc := httptest.NewRecorder()
-	rw := newResponseWriter(rc, true)
+	rw := newResponseWriter(rc, true, nil)
 
 	_, err := rw.Write([]byte("test"))
 	require.NoError(t, err)
@@ -250,59 +254,46 @@ func TestResponseWriter(t *testing.T) {
 	assert.Equal(t, "test", rc.Body.String(), "body expected to be test but was %s", rc.Body.String())
 }
 
-func TestStripQueryString(t *testing.T) {
-	t.Parallel()
-	type args struct {
-		path string
-	}
-	tests := map[string]struct {
-		args         args
-		expectedPath string
-		expectedErr  error
-	}{
-		"query string 1": {
-			args: args{
-				path: "foo?bar=value1&baz=value2",
-			},
-			expectedPath: "foo",
-		},
-		"query string 2": {
-			args: args{
-				path: "/foo?bar=value1&baz=value2",
-			},
-			expectedPath: "/foo",
-		},
-		"query string 3": {
-			args: args{
-				path: "http://foo/bar?baz=value1",
-			},
-			expectedPath: testURL,
-		},
-		"no query string": {
-			args: args{
-				path: testURL,
-			},
-			expectedPath: testURL,
-		},
-		middlewareEmptyTestCase: {
-			args: args{
-				path: "",
-			},
-			expectedPath: "",
-		},
-	}
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			s, err := stripQueryString(tt.args.path)
-			if tt.expectedErr != nil {
-				assert.EqualError(t, err, tt.expectedErr.Error())
-			} else {
-				require.NoError(t, err)
-				assert.Equal(t, tt.expectedPath, s)
-			}
-		})
-	}
+func TestResponseWriterPayloadCapture(t *testing.T) {
+	t.Run("does not capture when disabled", func(t *testing.T) {
+		rc := httptest.NewRecorder()
+		rw := newResponseWriter(rc, false, nil)
+		_, err := rw.Write([]byte("hello world"))
+		require.NoError(t, err)
+		assert.Equal(t, "hello world", rc.Body.String())
+		assert.Empty(t, rw.responsePayload.Bytes())
+	})
+
+	t.Run("does not capture when status does not match predicate", func(t *testing.T) {
+		scl, err := NewStatusCodeLoggerHandler("500")
+		require.NoError(t, err)
+		rc := httptest.NewRecorder()
+		rw := newResponseWriter(rc, true, scl.shouldLog)
+		rw.WriteHeader(http.StatusOK)
+		_, err = rw.Write([]byte("ok body"))
+		require.NoError(t, err)
+		assert.Equal(t, "ok body", rc.Body.String())
+		assert.Empty(t, rw.responsePayload.Bytes())
+	})
+
+	t.Run("captures and caps payload at maxResponsePayloadBytes when status matches", func(t *testing.T) {
+		scl, err := NewStatusCodeLoggerHandler("500")
+		require.NoError(t, err)
+		rc := httptest.NewRecorder()
+		rw := newResponseWriter(rc, true, scl.shouldLog)
+		rw.WriteHeader(http.StatusInternalServerError)
+
+		largeBody := bytes.Repeat([]byte("a"), maxResponsePayloadBytes+1024)
+		n, err := rw.Write(largeBody)
+		require.NoError(t, err)
+		assert.Equal(t, len(largeBody), n)
+		// Second write after buffer is already full must still pass through without growing payload.
+		n2, err := rw.Write([]byte("more"))
+		require.NoError(t, err)
+		assert.Equal(t, 4, n2)
+		assert.Equal(t, len(largeBody)+4, rc.Body.Len())
+		assert.Equal(t, maxResponsePayloadBytes, rw.responsePayload.Len())
+	})
 }
 
 func TestNewCompressionMiddleware(t *testing.T) {
@@ -332,6 +323,7 @@ func TestNewCompressionMiddleware(t *testing.T) {
 			handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Add("Content-Length", "123")
 				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte("hello"))
 			})
 			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/test", nil)
 			require.NoError(t, err)
@@ -342,6 +334,7 @@ func TestNewCompressionMiddleware(t *testing.T) {
 			compressionMiddleware(handler).ServeHTTP(rc, req)
 			actual := rc.Header().Get("Content-Encoding")
 			assert.Equal(t, tt.compressionTypeHeader, actual)
+			assert.Equal(t, encoding.AcceptEncodingHeader, rc.Header().Get("Vary"))
 
 			cl := rc.Header().Get("Content-Length")
 			assert.Empty(t, cl)
@@ -425,6 +418,9 @@ func TestNewCompressionMiddlewareServer(t *testing.T) {
 		t.Run(fmt.Sprintf("%d - %s", tt.status, tt.expectedEncoding), func(t *testing.T) {
 			handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(tt.status)
+				if bodyAllowedForStatus(tt.status) {
+					_, _ = w.Write([]byte("hello"))
+				}
 			})
 
 			compressionMiddleware := tt.cm
@@ -447,7 +443,10 @@ func TestNewCompressionMiddlewareServer(t *testing.T) {
 func TestNewCompressionMiddleware_Ignore(t *testing.T) {
 	var ceh string // accept-encoding, content type
 
-	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) })
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte("hello"))
+	})
 	middleware, err := NewCompression(8, "/metrics")
 	require.NoError(t, err)
 	require.NotNil(t, middleware)
@@ -478,7 +477,10 @@ func TestNewCompressionMiddleware_Ignore(t *testing.T) {
 }
 
 func TestNewCompressionMiddleware_Headers(t *testing.T) {
-	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("hello"))
+	})
 	middleware, err := NewCompression(8, "/metrics")
 	require.NoError(t, err)
 
@@ -486,17 +488,24 @@ func TestNewCompressionMiddleware_Headers(t *testing.T) {
 		cm               Func
 		statusCode       int
 		encodingExpected string
+		varyExpected     string
 	}{
-		gzipHeader:            {cm: middleware, statusCode: http.StatusOK, encodingExpected: gzipHeader},
-		deflateHeader:         {cm: middleware, statusCode: http.StatusOK, encodingExpected: deflateHeader},
-		"gzip, *":             {cm: middleware, statusCode: http.StatusOK, encodingExpected: gzipHeader},
-		"deflate, *":          {cm: middleware, statusCode: http.StatusOK, encodingExpected: deflateHeader},
-		"invalid, gzip, *":    {cm: middleware, statusCode: http.StatusOK, encodingExpected: gzipHeader},
-		"invalid, deflate, *": {cm: middleware, statusCode: http.StatusOK, encodingExpected: deflateHeader},
-		"invalid":             {cm: middleware, statusCode: http.StatusNotAcceptable, encodingExpected: ""},
+		gzipHeader:            {cm: middleware, statusCode: http.StatusOK, encodingExpected: gzipHeader, varyExpected: encoding.AcceptEncodingHeader},
+		deflateHeader:         {cm: middleware, statusCode: http.StatusOK, encodingExpected: deflateHeader, varyExpected: encoding.AcceptEncodingHeader},
+		"gzip, *":             {cm: middleware, statusCode: http.StatusOK, encodingExpected: gzipHeader, varyExpected: encoding.AcceptEncodingHeader},
+		"deflate, *":          {cm: middleware, statusCode: http.StatusOK, encodingExpected: deflateHeader, varyExpected: encoding.AcceptEncodingHeader},
+		"invalid, gzip, *":    {cm: middleware, statusCode: http.StatusOK, encodingExpected: gzipHeader, varyExpected: encoding.AcceptEncodingHeader},
+		"invalid, deflate, *": {cm: middleware, statusCode: http.StatusOK, encodingExpected: deflateHeader, varyExpected: encoding.AcceptEncodingHeader},
+		"invalid":             {cm: middleware, statusCode: http.StatusOK, encodingExpected: identityHeader},
+		"br":                  {cm: middleware, statusCode: http.StatusOK, encodingExpected: identityHeader},
+		"zstd":                {cm: middleware, statusCode: http.StatusOK, encodingExpected: identityHeader},
+		"gzip;q=0":            {cm: middleware, statusCode: http.StatusOK, encodingExpected: identityHeader},
+		"identity;q=0":        {cm: middleware, statusCode: http.StatusNotAcceptable, encodingExpected: ""},
+		"br, identity;q=0":    {cm: middleware, statusCode: http.StatusNotAcceptable, encodingExpected: ""},
+		"*;q=0":               {cm: middleware, statusCode: http.StatusNotAcceptable, encodingExpected: ""},
 		"invalid, *":          {cm: middleware, statusCode: http.StatusOK, encodingExpected: ""},
 		"identity":            {cm: middleware, statusCode: http.StatusOK, encodingExpected: identityHeader},
-		"gzip, identity":      {cm: middleware, statusCode: http.StatusOK, encodingExpected: gzipHeader},
+		"gzip, identity":      {cm: middleware, statusCode: http.StatusOK, encodingExpected: gzipHeader, varyExpected: encoding.AcceptEncodingHeader},
 		"*":                   {cm: middleware, statusCode: http.StatusOK, encodingExpected: ""},
 		"":                    {cm: middleware, statusCode: http.StatusOK, encodingExpected: identityHeader},
 		"not present":         {cm: middleware, statusCode: http.StatusOK, encodingExpected: identityHeader},
@@ -520,10 +529,138 @@ func TestNewCompressionMiddleware_Headers(t *testing.T) {
 			assert.Equal(t, tt.statusCode, rc1.Code)
 
 			contentEncodingHeader := rc1.Header().Get("Content-Encoding")
-			assert.NotNil(t, contentEncodingHeader)
 			assert.Equal(t, tt.encodingExpected, contentEncodingHeader)
+			assert.Equal(t, tt.varyExpected, rc1.Header().Get("Vary"))
 		})
 	}
+}
+
+func TestNewCompressionMiddleware_HEADAndEmptyBody(t *testing.T) {
+	cm, err := NewCompression(6)
+	require.NoError(t, err)
+
+	t.Run("HEAD skips compression without ErrBodyNotAllowed", func(t *testing.T) {
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		s := httptest.NewServer(cm(handler))
+		defer s.Close()
+
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodHead, s.URL, nil)
+		require.NoError(t, err)
+		req.Header.Set("Accept-Encoding", gzipHeader)
+
+		resp, err := s.Client().Do(req)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Empty(t, resp.Header.Get("Content-Encoding"))
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.Empty(t, body)
+	})
+
+	t.Run("empty body does not write gzip trailer or Content-Encoding", func(t *testing.T) {
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/empty", nil)
+		require.NoError(t, err)
+		req.Header.Set("Accept-Encoding", gzipHeader)
+
+		rc := httptest.NewRecorder()
+		cm(handler).ServeHTTP(rc, req)
+
+		assert.Equal(t, http.StatusOK, rc.Code)
+		assert.Empty(t, rc.Header().Get("Content-Encoding"))
+		assert.Empty(t, rc.Body.Bytes())
+	})
+
+	t.Run("preserves existing Vary header without duplicating Accept-Encoding", func(t *testing.T) {
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Add("Vary", "Origin")
+			_, _ = w.Write([]byte("hello"))
+		})
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/vary", nil)
+		require.NoError(t, err)
+		req.Header.Set("Accept-Encoding", gzipHeader)
+
+		rc := httptest.NewRecorder()
+		cm(handler).ServeHTTP(rc, req)
+
+		assert.Equal(t, []string{"Origin", encoding.AcceptEncodingHeader}, rc.Header().Values("Vary"))
+	})
+
+	t.Run("does not duplicate Accept-Encoding when already present in Vary", func(t *testing.T) {
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Vary", "Origin, accept-encoding")
+			_, _ = w.Write([]byte("hello"))
+		})
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/vary-dup", nil)
+		require.NoError(t, err)
+		req.Header.Set("Accept-Encoding", gzipHeader)
+
+		rc := httptest.NewRecorder()
+		cm(handler).ServeHTTP(rc, req)
+
+		assert.Equal(t, []string{"Origin, accept-encoding"}, rc.Header().Values("Vary"))
+	})
+
+	t.Run("ignores duplicate WriteHeader calls and falls back on invalid compression level", func(t *testing.T) {
+		for _, enc := range []string{gzipHeader, deflateHeader} {
+			rc := httptest.NewRecorder()
+			dw := &dynamicCompressionResponseWriter{
+				ResponseWriter: rc,
+				Encoding:       enc,
+				deflateLevel:   99,
+			}
+			dw.WriteHeader(http.StatusCreated)
+			dw.WriteHeader(http.StatusBadRequest)
+			_, err := dw.Write([]byte("plain"))
+			require.NoError(t, err)
+			require.NoError(t, dw.Close())
+
+			assert.Equal(t, http.StatusCreated, rc.Code)
+			assert.Empty(t, rc.Header().Get("Content-Encoding"))
+			assert.Equal(t, "plain", rc.Body.String())
+		}
+	})
+
+	t.Run("gzip respects configured deflateLevel", func(t *testing.T) {
+		payload := []byte(strings.Repeat("patron compression level test payload ", 200))
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write(payload)
+		})
+
+		cmNoComp, err := NewCompression(gzip.NoCompression)
+		require.NoError(t, err)
+		cmBestComp, err := NewCompression(gzip.BestCompression)
+		require.NoError(t, err)
+
+		req1, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/level", nil)
+		require.NoError(t, err)
+		req1.Header.Set("Accept-Encoding", gzipHeader)
+		rc1 := httptest.NewRecorder()
+		cmNoComp(handler).ServeHTTP(rc1, req1)
+
+		req2, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/level", nil)
+		require.NoError(t, err)
+		req2.Header.Set("Accept-Encoding", gzipHeader)
+		rc2 := httptest.NewRecorder()
+		cmBestComp(handler).ServeHTTP(rc2, req2)
+
+		assert.Greater(t, rc1.Body.Len(), rc2.Body.Len())
+
+		for _, rc := range []*httptest.ResponseRecorder{rc1, rc2} {
+			gr, err := gzip.NewReader(rc.Body)
+			require.NoError(t, err)
+			decompressed, err := io.ReadAll(gr)
+			require.NoError(t, err)
+			require.NoError(t, gr.Close())
+			assert.Equal(t, payload, decompressed)
+		}
+	})
 }
 
 func TestSelectEncoding(t *testing.T) {
@@ -539,7 +676,18 @@ func TestSelectEncoding(t *testing.T) {
 		{given: gzipHeader, expected: gzipHeader},
 		{given: deflateHeader, expected: deflateHeader},
 
-		{given: "whatever", expected: "", isErr: true, optionalName: "whatever, not supported"},
+		{given: "whatever", expected: identityHeader, optionalName: "whatever, not supported falls back to identity"},
+		{given: "br", expected: identityHeader, optionalName: "br falls back to identity"},
+		{given: "zstd", expected: identityHeader, optionalName: "zstd falls back to identity"},
+		{given: "gzip;q=0", expected: identityHeader, optionalName: "gzip forbidden falls back to identity"},
+		{given: "gzip;q=0, deflate;q=0", expected: identityHeader, optionalName: "all compressed forbidden falls back to identity"},
+		{given: "gzip;q=0, deflate;q=0.5", expected: deflateHeader, optionalName: "gzip forbidden selects deflate"},
+		{given: "identity;q=0", expected: "", isErr: true, optionalName: "identity forbidden"},
+		{given: "br, identity;q=0", expected: "", isErr: true, optionalName: "unsupported and identity forbidden"},
+		{given: "*;q=0", expected: "", isErr: true, optionalName: "wildcard forbidden"},
+		{given: "br, *;q=0", expected: "", isErr: true, optionalName: "unsupported and wildcard forbidden"},
+		{given: "gzip, identity;q=0", expected: gzipHeader, optionalName: "gzip allowed even when identity forbidden"},
+		{given: "gzip, , deflate", expected: gzipHeader, optionalName: "empty entry ignored"},
 		{given: "whatever, *", expected: "*", optionalName: "whatever, but also a star"},
 
 		{given: "gzip, deflate", expected: gzipHeader},
@@ -772,7 +920,10 @@ func (fw *failWriter) WriteHeader(_ int) {
 
 func TestSetResponseWriterStatusOnResponseFailWrite(t *testing.T) {
 	failWriter := &failWriter{}
-	failDynamicCompressionResponseWriter := &dynamicCompressionResponseWriter{failWriter, "", nil, 0, 6}
+	failDynamicCompressionResponseWriter := &dynamicCompressionResponseWriter{
+		ResponseWriter: failWriter,
+		deflateLevel:   6,
+	}
 
 	tests := []struct {
 		Name           string
@@ -780,11 +931,11 @@ func TestSetResponseWriterStatusOnResponseFailWrite(t *testing.T) {
 	}{
 		{
 			Name:           "Failing responseWriter with http.responseWriter",
-			ResponseWriter: newResponseWriter(failWriter, false),
+			ResponseWriter: newResponseWriter(failWriter, false, nil),
 		},
 		{
 			Name:           "Failing responseWriter with http.responseWriter",
-			ResponseWriter: newResponseWriter(failDynamicCompressionResponseWriter, false),
+			ResponseWriter: newResponseWriter(failDynamicCompressionResponseWriter, false, nil),
 		},
 	}
 

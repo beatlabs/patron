@@ -1,6 +1,7 @@
 package http
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 
@@ -38,6 +39,9 @@ type LivenessCheckFunc func() AliveStatus
 
 // LivenessCheckRoute returns a route for liveness checks.
 func LivenessCheckRoute(acf LivenessCheckFunc) (*Route, error) {
+	if acf == nil {
+		return nil, errors.New("alive check function is nil")
+	}
 	f := func(w http.ResponseWriter, r *http.Request) {
 		val := acf()
 		switch val {
@@ -56,6 +60,9 @@ func LivenessCheckRoute(acf LivenessCheckFunc) (*Route, error) {
 
 // ReadyCheckRoute returns a route for ready checks.
 func ReadyCheckRoute(rcf ReadyCheckFunc) (*Route, error) {
+	if rcf == nil {
+		return nil, errors.New("ready check function is nil")
+	}
 	f := func(w http.ResponseWriter, r *http.Request) {
 		val := rcf()
 		switch val {

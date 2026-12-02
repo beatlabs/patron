@@ -88,14 +88,16 @@ func handler(exec executor, rc *RouteCache) func(request *handlerRequest) (respo
 			cfg.expiryValidator = expiryCheck
 		}
 
-		rsp = getResponse(request.ctx, cfg, request.path, key, now, rc, exec)
+		rsp = getResponse(request.ctx, cfg, request.route, key, now, rc, exec)
 		if rsp.Err != nil {
 			return nil, rsp.Err
 		}
 
-		addResponseHeaders(now, rsp.Response.Header, rsp, rc.age.max)
-		if !rsp.FromCache && !cfg.noCache {
-			save(request.ctx, request.path, key, rsp, rc.cache, time.Duration(rc.age.max)*time.Second)
+		if isCacheableStatusCode(rsp.Response.StatusCode) {
+			addResponseHeaders(now, rsp.Response.Header, rsp, rc.age.max)
+			if !rsp.FromCache && !cfg.noCache {
+				save(request.ctx, request.route, key, rsp, rc.cache, time.Duration(rc.age.max)*time.Second)
+			}
 		}
 
 		return &rsp.Response, nil
@@ -128,8 +130,9 @@ func getResponse(ctx context.Context, cfg *control, path, key string, now int64,
 			rsp.Warning = "last-valid"
 			observeCacheHit(ctx, path)
 		} else {
+			oldAge := now - rsp.LastValid
 			rsp = tmpRsp
-			observeCacheEvict(ctx, path, cx, now-rsp.LastValid)
+			observeCacheEvict(ctx, path, cx, oldAge)
 		}
 	} else {
 		// add any Warning generated while parsing the headers
@@ -224,9 +227,13 @@ func extractRequestHeaders(header string, minAge, maxFresh int64) *control {
 
 	wrn := make([]string, 0)
 
-	for _, header := range strings.Split(header, ",") {
-		keyValue := strings.Split(header, "=")
-		headerKey := strings.ToLower(keyValue[0])
+	for directive := range strings.SplitSeq(header, ",") {
+		directive = strings.TrimSpace(directive)
+		keyValue := strings.Split(directive, "=")
+		headerKey := strings.ToLower(strings.TrimSpace(keyValue[0]))
+		if len(keyValue) > 1 {
+			keyValue[1] = strings.TrimSpace(keyValue[1])
+		}
 		switch headerKey {
 		case headerCacheMaxAge:
 			/**
@@ -274,15 +281,15 @@ func extractRequestHeaders(header string, minAge, maxFresh int64) *control {
 			it SHOULD NOT include min-fresh, max-stale, or max-age.
 			request should be accompanied by an ETag token
 			*/
-			fallthrough
-		case controlNoStore:
-			/**
-			no storage whatsoever
-			*/
 			wrn = append(wrn, fmt.Sprintf("max-age=%d", minAge))
 			cfg.validators = append(cfg.validators, func(age, _ int64) (bool, validationContext) {
 				return age <= minAge, maxAgeValidation
 			})
+		case controlNoStore:
+			/**
+			no storage whatsoever
+			*/
+			cfg.noCache = true
 		case controlOnlyIfCached:
 			/**
 			return only if is in cache , otherwise 504
@@ -291,7 +298,7 @@ func extractRequestHeaders(header string, minAge, maxFresh int64) *control {
 		case controlEmpty:
 			// nothing to do here
 		default:
-			slog.Warn("unrecognised cache header", slog.String("header", header))
+			slog.Warn("unrecognised cache header", slog.String("header", directive))
 		}
 	}
 	if len(wrn) > 0 {
@@ -303,6 +310,24 @@ func extractRequestHeaders(header string, minAge, maxFresh int64) *control {
 
 func hasNoAgeConfig(minAge, maxFresh int64) bool {
 	return minAge == 0 && maxFresh == 0
+}
+
+// isCacheableStatusCode reports whether statusCode is heuristically cacheable
+// per RFC 9110 §15.1 (2xx/3xx subset). Zero is treated as http.StatusOK.
+func isCacheableStatusCode(statusCode int) bool {
+	switch statusCode {
+	case 0,
+		http.StatusOK,
+		http.StatusNonAuthoritativeInfo,
+		http.StatusNoContent,
+		http.StatusPartialContent,
+		http.StatusMultipleChoices,
+		http.StatusMovedPermanently,
+		http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
 }
 
 func generateETag(key []byte, t int) string {

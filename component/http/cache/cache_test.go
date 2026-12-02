@@ -102,11 +102,39 @@ func TestExtractCacheHeaders(t *testing.T) {
 		{
 			headers: map[string]string{HeaderCacheControl: "no-store"},
 			cfg: cacheRequestCondition{
+				noCache:    true,
+				forceCache: false,
+				validators: 0,
+			},
+			wrn: "",
+		},
+		// directives with surrounding whitespace
+		{
+			headers: map[string]string{HeaderCacheControl: "no-cache, max-age=10"},
+			cfg: cacheRequestCondition{
 				noCache:    false,
 				forceCache: false,
-				validators: 1,
+				validators: 2,
 			},
 			wrn: maxAgeFive,
+		},
+		{
+			headers: map[string]string{HeaderCacheControl: " min-fresh = 5 , max-age = 5 "},
+			cfg: cacheRequestCondition{
+				noCache:    false,
+				forceCache: false,
+				validators: 2,
+			},
+			wrn: "",
+		},
+		{
+			headers: map[string]string{HeaderCacheControl: " no-store "},
+			cfg: cacheRequestCondition{
+				noCache:    true,
+				forceCache: false,
+				validators: 0,
+			},
+			wrn: "",
 		},
 	}
 
@@ -1559,23 +1587,22 @@ func TestMinAgeCache_WithNoStoreHeaders(t *testing.T) {
 				},
 				err: nil,
 			},
-			// expecting cached Response, as we are using no-store Header but are within the minAge limit
+			// expecting fresh Response, as no-store bypasses cache even within minAge
 			{
 				requestParams: newRequestAt(2, "no-store"),
 				routeConfig:   rc,
-				response:      &responseStruct{Payload: 0, Header: testHeaderWithWarning(8, "max-age=2")},
+				response:      &responseStruct{Payload: 20, Header: testHeader(10)},
 				metrics: testMetrics{
 					map[string]*metricState{
 						"/": {
 							additions: 1,
 							misses:    1,
-							hits:      1,
 						},
 					},
 				},
 				err: nil,
 			},
-			// expecting new Response, as we are using no-store Header
+			// expecting fresh Response, as we are using no-store Header
 			{
 				requestParams: newRequestAt(5, "no-store"),
 				routeConfig:   rc,
@@ -1583,10 +1610,8 @@ func TestMinAgeCache_WithNoStoreHeaders(t *testing.T) {
 				metrics: testMetrics{
 					map[string]*metricState{
 						"/": {
-							additions: 2,
+							additions: 1,
 							misses:    1,
-							hits:      1,
-							evictions: 1,
 						},
 					},
 				},
@@ -1639,6 +1664,87 @@ func TestCache_WithForceCacheHeaders(t *testing.T) {
 		},
 	}
 	assertCache(t, args)
+}
+
+func TestCache_EvictionAgeAndRoutePatternMetrics(t *testing.T) {
+	read := metricsdk.NewManualReader()
+	provider := metricsdk.NewMeterProvider(metricsdk.WithReader(read))
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+
+	origHist := cacheExpirationHistogram
+	origCounter := cacheStatusCounter
+	var err error
+	cacheExpirationHistogram, err = provider.Meter(packageName).Int64Histogram("http.cache.expiration")
+	require.NoError(t, err)
+	cacheStatusCounter, err = provider.Meter(packageName).Int64Counter("http.cache.status")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		cacheExpirationHistogram = origHist
+		cacheStatusCounter = origCounter
+	})
+
+	origNow := NowSeconds
+	t.Cleanup(func() { NowSeconds = origNow })
+
+	tc := newTestingCache()
+	now := int64(100)
+	tc.instant = func() int64 { return now }
+	NowSeconds = func() int64 { return now }
+
+	rc, errs := NewRouteCache(tc, Age{Min: 5 * time.Second, Max: 30 * time.Second})
+	require.Empty(t, errs)
+
+	exec := func(ts int64, _ string) *response {
+		return &response{
+			Response: handlerResponse{
+				Bytes:      []byte(strconv.FormatInt(ts, 10)),
+				Header:     make(http.Header),
+				StatusCode: http.StatusOK,
+			},
+			LastValid: ts,
+			Etag:      generateETag([]byte("k"), int(ts)),
+		}
+	}
+
+	// First request at t=100 populates cache under pattern "GET /items/{id}"
+	req1, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/items/42", nil)
+	require.NoError(t, err)
+	req1.Pattern = "GET /items/{id}"
+	_, err = handler(exec, rc)(toCacheHandlerRequest(req1))
+	require.NoError(t, err)
+
+	// Second request at t=108 with max-age=5 evicts entry of age 8
+	now = 108
+	req2, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/items/42", nil)
+	require.NoError(t, err)
+	req2.Pattern = "GET /items/{id}"
+	req2.Header.Set(HeaderCacheControl, "max-age=5")
+	_, err = handler(exec, rc)(toCacheHandlerRequest(req2))
+	require.NoError(t, err)
+
+	collected := &metricdata.ResourceMetrics{}
+	require.NoError(t, read.Collect(context.Background(), collected))
+	require.NotEmpty(t, collected.ScopeMetrics)
+
+	var foundEvictAge bool
+	var foundRoutePattern bool
+	for _, m := range collected.ScopeMetrics[0].Metrics {
+		if m.Name == "http.cache.expiration" {
+			hist, ok := m.Data.(metricdata.Histogram[int64])
+			require.True(t, ok)
+			require.Len(t, hist.DataPoints, 1)
+			dp := hist.DataPoints[0]
+			assert.Equal(t, int64(8), dp.Sum)
+			assert.Equal(t, uint64(1), dp.Count)
+			foundEvictAge = true
+			if val, ok := dp.Attributes.Value("route"); ok {
+				assert.Equal(t, "GET /items/{id}", val.AsString())
+				foundRoutePattern = true
+			}
+		}
+	}
+	assert.True(t, foundEvictAge, "expected http.cache.expiration metric to be recorded")
+	assert.True(t, foundRoutePattern, "expected route attribute to use req.Pattern")
 }
 
 func assertCache(t *testing.T, args [][]testArgs) {

@@ -12,6 +12,7 @@ type handlerRequest struct {
 	ctx    context.Context
 	header string
 	path   string
+	route  string
 	query  string
 }
 
@@ -27,10 +28,15 @@ func toCacheHandlerRequest(req *http.Request) *handlerRequest {
 		path = req.URL.Path
 		query = req.URL.RawQuery
 	}
+	route := req.Pattern
+	if route == "" {
+		route = path
+	}
 	return &handlerRequest{
 		ctx:    req.Context(),
 		header: header,
 		path:   path,
+		route:  route,
 		query:  query,
 	}
 }
@@ -42,8 +48,9 @@ func (c *handlerRequest) getKey() string {
 
 // handlerResponse is the dedicated Response object for the cache handler.
 type handlerResponse struct {
-	Bytes  []byte
-	Header http.Header
+	Bytes      []byte
+	Header     http.Header
+	StatusCode int
 }
 
 // response is the struct representing an object retrieved or ready to be put into the route cache.

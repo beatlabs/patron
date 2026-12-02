@@ -95,6 +95,8 @@ func (s *Service) Run(ctx context.Context, components ...Component) error {
 		}
 	}
 
+	defer signal.Stop(s.termSig)
+
 	defer func() {
 		ctx, cnl := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cnl()
@@ -140,7 +142,6 @@ func (s *Service) waitTermination(chErr <-chan error) error {
 			switch sig {
 			case syscall.SIGHUP:
 				s.sighupHandler()
-				return nil
 			default:
 				return nil
 			}

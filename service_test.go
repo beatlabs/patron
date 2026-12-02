@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/beatlabs/patron/observability"
 	"github.com/stretchr/testify/assert"
@@ -18,6 +21,7 @@ import (
 const (
 	serviceTestSuccess = "success"
 	serviceName        = "name"
+	testServiceName    = "test-service"
 )
 
 type testRunComponent struct {
@@ -28,6 +32,12 @@ type testRunComponent struct {
 func (c *testRunComponent) Run(_ context.Context) error {
 	c.ran.Store(true)
 	return c.err
+}
+
+type componentFunc func(ctx context.Context) error
+
+func (f componentFunc) Run(ctx context.Context) error {
+	return f(ctx)
 }
 
 func TestMain(m *testing.M) {
@@ -94,7 +104,7 @@ func TestRunRejectsNilComponentBeforeStartingAny(t *testing.T) {
 	t.Parallel()
 
 	service := &Service{
-		name:                  "test-service",
+		name:                  testServiceName,
 		termSig:               make(chan os.Signal, 1),
 		observabilityProvider: &observability.Provider{},
 	}
@@ -110,7 +120,7 @@ func TestRunRejectsEmptyComponents(t *testing.T) {
 	t.Parallel()
 
 	service := &Service{
-		name:                  "test-service",
+		name:                  testServiceName,
 		termSig:               make(chan os.Signal, 1),
 		observabilityProvider: &observability.Provider{},
 	}
@@ -118,6 +128,177 @@ func TestRunRejectsEmptyComponents(t *testing.T) {
 	err := service.Run(context.Background())
 
 	require.EqualError(t, err, "components are empty or nil")
+}
+
+func TestRunExecutesComponents(t *testing.T) {
+	t.Parallel()
+
+	service := &Service{
+		name:                  testServiceName,
+		termSig:               make(chan os.Signal, 1),
+		observabilityProvider: &observability.Provider{},
+	}
+
+	var comp1Ran, comp2Ran, comp2Canceled atomic.Bool
+	comp2Started := make(chan struct{})
+
+	comp1 := componentFunc(func(_ context.Context) error {
+		<-comp2Started
+		comp1Ran.Store(true)
+		return nil
+	})
+	comp2 := componentFunc(func(ctx context.Context) error {
+		comp2Ran.Store(true)
+		close(comp2Started)
+		<-ctx.Done()
+		comp2Canceled.Store(true)
+		return nil
+	})
+
+	err := service.Run(t.Context(), comp1, comp2)
+
+	require.NoError(t, err)
+	assert.True(t, comp1Ran.Load())
+	assert.True(t, comp2Ran.Load())
+	assert.True(t, comp2Canceled.Load())
+}
+
+func TestRunAggregatesComponentErrors(t *testing.T) {
+	t.Parallel()
+
+	service := &Service{
+		name:                  testServiceName,
+		termSig:               make(chan os.Signal, 1),
+		observabilityProvider: &observability.Provider{},
+	}
+
+	errComp1 := errors.New("component 1 failed")
+	errComp2 := errors.New("component 2 shutdown failed")
+	comp2Started := make(chan struct{})
+
+	comp1 := componentFunc(func(_ context.Context) error {
+		<-comp2Started
+		return errComp1
+	})
+	comp2 := componentFunc(func(ctx context.Context) error {
+		close(comp2Started)
+		<-ctx.Done()
+		return errComp2
+	})
+
+	err := service.Run(t.Context(), comp1, comp2)
+
+	require.ErrorIs(t, err, errComp1)
+	require.ErrorIs(t, err, errComp2)
+}
+
+func TestRunSIGHUPInvokesHandlerAndKeepsRunning(t *testing.T) {
+	t.Parallel()
+
+	sighupCalled := make(chan struct{}, 2)
+	var sighupCount atomic.Int32
+
+	service := &Service{
+		name:    testServiceName,
+		termSig: make(chan os.Signal, 1),
+		sighupHandler: func() {
+			sighupCount.Add(1)
+			sighupCalled <- struct{}{}
+		},
+		observabilityProvider: &observability.Provider{},
+	}
+
+	started := make(chan struct{})
+	var canceled atomic.Bool
+	comp := componentFunc(func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		canceled.Store(true)
+		return nil
+	})
+
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- service.Run(t.Context(), comp)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "component did not start")
+	}
+
+	service.termSig <- syscall.SIGHUP
+	select {
+	case <-sighupCalled:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "first SIGHUP handler was not invoked")
+	}
+
+	select {
+	case err := <-runErr:
+		require.FailNowf(t, "service exited after SIGHUP", "err=%v", err)
+	default:
+	}
+
+	service.termSig <- syscall.SIGHUP
+	select {
+	case <-sighupCalled:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "second SIGHUP handler was not invoked")
+	}
+	assert.False(t, canceled.Load())
+
+	service.termSig <- syscall.SIGTERM
+	select {
+	case err := <-runErr:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "service did not exit after SIGTERM")
+	}
+
+	assert.Equal(t, int32(2), sighupCount.Load())
+	assert.True(t, canceled.Load())
+}
+
+func TestRunSIGTERMShutsDownCleanly(t *testing.T) {
+	t.Parallel()
+
+	service := &Service{
+		name:                  testServiceName,
+		termSig:               make(chan os.Signal, 1),
+		observabilityProvider: &observability.Provider{},
+	}
+
+	started := make(chan struct{})
+	var canceled atomic.Bool
+	comp := componentFunc(func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		canceled.Store(true)
+		return nil
+	})
+
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- service.Run(t.Context(), comp)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "component did not start")
+	}
+
+	service.termSig <- syscall.SIGTERM
+	select {
+	case err := <-runErr:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "service did not exit after SIGTERM")
+	}
+
+	assert.True(t, canceled.Load())
 }
 
 func TestNew_WithJSONLogger_ConfiguresDefaultLogger(t *testing.T) {

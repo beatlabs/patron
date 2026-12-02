@@ -15,6 +15,7 @@ import (
 	patrontrace "github.com/beatlabs/patron/observability/trace"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	tracesdk "go.opentelemetry.io/otel/sdk/trace"
@@ -260,8 +261,14 @@ func Test_batch_ACK(t *testing.T) {
 func Test_batch_ACK_NilFailureFieldsAndErrorMetric(t *testing.T) {
 	t.Cleanup(func() { traceExporter.Reset() })
 
+	prevProvider := otel.GetMeterProvider()
 	shutdownProvider, collectMetrics := test.SetupMetrics(context.Background(), t)
-	defer shutdownProvider()
+	initMetrics()
+	t.Cleanup(func() {
+		shutdownProvider()
+		otel.SetMeterProvider(prevProvider)
+		initMetrics()
+	})
 
 	msg1 := createMessage(nil, "1")
 	msg2 := createMessage(nil, "2")

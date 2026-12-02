@@ -19,6 +19,7 @@ import (
 	"github.com/beatlabs/patron/internal/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
 )
 
 const (
@@ -36,8 +37,14 @@ func Test_SQS_Consume(t *testing.T) {
 	// Metrics setup
 	ctx := context.Background()
 
+	prevProvider := otel.GetMeterProvider()
 	shutdownProvider, collectMetrics := test.SetupMetrics(ctx, t)
-	defer shutdownProvider()
+	initMetrics()
+	t.Cleanup(func() {
+		shutdownProvider()
+		otel.SetMeterProvider(prevProvider)
+		initMetrics()
+	})
 
 	const queueName = "test-sqs-consume"
 	const correlationID = "123"

@@ -235,6 +235,18 @@ func TestClose_FlushTimeout(t *testing.T) {
 	}
 }
 
+func TestClose_DefaultFlushTimeout(t *testing.T) {
+	t.Parallel()
+
+	p, err := New([]string{testUnreachableBroker})
+	require.NoError(t, err)
+	p.flushTimeout = 0
+
+	assert.NotPanics(t, func() {
+		p.Close()
+	})
+}
+
 func TestInjectCorrelationHeader(t *testing.T) {
 	t.Parallel()
 

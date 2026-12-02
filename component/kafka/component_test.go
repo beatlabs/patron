@@ -548,6 +548,7 @@ func Test_deduplicateRecords(t *testing.T) {
 type mockKafkaClient struct {
 	mu               sync.Mutex
 	pollFunc         func(ctx context.Context) kgo.Fetches
+	commitErr        error
 	committedRecords []*kgo.Record
 	markedRecords    []*kgo.Record
 	allowRebalanceCt int
@@ -563,6 +564,9 @@ func (m *mockKafkaClient) PollFetches(ctx context.Context) kgo.Fetches {
 func (m *mockKafkaClient) CommitRecords(_ context.Context, rs ...*kgo.Record) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.commitErr != nil {
+		return m.commitErr
+	}
 	m.committedRecords = append(m.committedRecords, rs...)
 	return nil
 }
@@ -824,4 +828,146 @@ func TestConsumerHandler_FlushSpanStatus(t *testing.T) {
 		require.Len(t, spans, 1)
 		assert.Equal(t, codes.Ok, spans[0].Status.Code)
 	})
+}
+
+func TestConsumerHandler_ConsumeEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("deadline exceeded shutdown propagates flush error", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+
+		tracer := kotel.NewTracer()
+		proc := &mockProcessor{errReturn: true}
+		handler := newConsumerHandler(ctx, "test", "grp", tracer, proc.Process, ExitStrategy, 10,
+			time.Second, false, false)
+		handler.recBuf = append(handler.recBuf, &kgo.Record{
+			Topic: "TEST_TOPIC", Partition: 0, Key: []byte("k1"), Value: []byte("v1"), Offset: 0,
+		})
+
+		err := handler.consume(ctx, &mockKafkaClient{})
+		require.ErrorIs(t, err, errProcess)
+	})
+
+	t.Run("client closed fetch exits consume cleanly", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		tracer := kotel.NewTracer()
+		proc := &mockProcessor{}
+		handler := newConsumerHandler(ctx, "test", "grp", tracer, proc.Process, ExitStrategy, 10,
+			time.Second, true, false)
+
+		cl := &mockKafkaClient{
+			pollFunc: func(_ context.Context) kgo.Fetches {
+				return kgo.Fetches{
+					{
+						Topics: []kgo.FetchTopic{
+							{
+								Topic: "TEST_TOPIC",
+								Partitions: []kgo.FetchPartition{
+									{Partition: 0, Err: kgo.ErrClientClosed},
+								},
+							},
+						},
+					},
+				}
+			},
+		}
+
+		err := handler.consume(ctx, cl)
+		require.NoError(t, err)
+	})
+
+	t.Run("fetch errors and batch flush error stop remaining partitions", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		tracer := kotel.NewTracer()
+		proc := &mockProcessor{errReturn: true}
+		handler := newConsumerHandler(ctx, "test", "grp", tracer, proc.Process, ExitStrategy, 1,
+			time.Second, true, false)
+
+		cl := &mockKafkaClient{
+			pollFunc: func(_ context.Context) kgo.Fetches {
+				return kgo.Fetches{
+					{
+						Topics: []kgo.FetchTopic{
+							{
+								Topic: "TEST_TOPIC",
+								Partitions: []kgo.FetchPartition{
+									{Partition: 0, Err: context.Canceled},
+									{Partition: 1, Err: errors.New("broker error")},
+									{
+										Partition: 2,
+										Records: []*kgo.Record{
+											{Topic: "TEST_TOPIC", Partition: 2, Key: []byte("k1"), Value: []byte("v1"), Offset: 0},
+										},
+									},
+									{
+										Partition: 3,
+										Records: []*kgo.Record{
+											{Topic: "TEST_TOPIC", Partition: 3, Key: []byte("k2"), Value: []byte("v2"), Offset: 0},
+										},
+									},
+								},
+							},
+						},
+					},
+				}
+			},
+		}
+
+		err := handler.consume(ctx, cl)
+		require.ErrorIs(t, err, errProcess)
+		assert.Equal(t, 1, proc.GetExecs())
+		assert.Positive(t, cl.getAllowRebalanceCount())
+	})
+
+	t.Run("timeout flush error is returned from consume", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		tracer := kotel.NewTracer()
+		proc := &mockProcessor{errReturn: true}
+		handler := newConsumerHandler(ctx, "test", "grp", tracer, proc.Process, ExitStrategy, 10,
+			10*time.Millisecond, true, false)
+		handler.recBuf = append(handler.recBuf, &kgo.Record{
+			Topic: "TEST_TOPIC", Partition: 0, Key: []byte("k1"), Value: []byte("v1"), Offset: 0,
+		})
+
+		cl := &mockKafkaClient{
+			pollFunc: func(pollCtx context.Context) kgo.Fetches {
+				<-pollCtx.Done()
+				return kgo.Fetches{}
+			},
+		}
+
+		err := handler.consume(ctx, cl)
+		require.ErrorIs(t, err, errProcess)
+	})
+}
+
+func TestConsumerHandler_FlushManualCommitError(t *testing.T) {
+	t.Parallel()
+
+	tracer := kotel.NewTracer()
+	proc := &mockProcessor{}
+	handler := newConsumerHandler(context.Background(), "test", "grp", tracer, proc.Process, ExitStrategy, 10,
+		10*time.Millisecond, true, false)
+	defer handler.ticker.Stop()
+
+	handler.recBuf = append(handler.recBuf, &kgo.Record{
+		Topic: "TEST_TOPIC", Partition: 0, Key: []byte("k1"), Value: []byte("v1"), Offset: 0,
+	})
+
+	commitErr := errors.New("commit failed")
+	cl := &mockKafkaClient{commitErr: commitErr}
+
+	err := handler.flush(cl)
+	require.ErrorIs(t, err, commitErr)
+	assert.Contains(t, err.Error(), "failed to commit records")
+	assert.Equal(t, 1, cl.getAllowRebalanceCount())
 }

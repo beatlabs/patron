@@ -55,19 +55,21 @@ func init() {
 }
 
 const (
-	successTopic1        = "successTopic1"
-	successTopic2        = "successTopic2"
-	failAllRetriesTopic2 = "failAllRetriesTopic2"
-	failAndRetryTopic2   = "failAndRetryTopic2"
-	broker               = "127.0.0.1:9092"
+	successTopic2 = "successTopic2"
+	broker        = "127.0.0.1:9092"
 )
+
+func uniqueTopic(prefix string) string {
+	return prefix + "-" + uuid.New().String()
+}
 
 func uniqueGroup(topic string) string {
 	return topic + "-group-" + uuid.New().String()
 }
 
 func TestKafkaComponent_Success(t *testing.T) {
-	require.NoError(t, createTopics(broker, successTopic1))
+	topic := uniqueTopic("successTopic1")
+	require.NoError(t, createTopics(t, broker, topic))
 
 	// Setup tracing
 	t.Cleanup(func() { traceExporter.Reset() })
@@ -82,10 +84,11 @@ func TestKafkaComponent_Success(t *testing.T) {
 
 	messages := make([]*kgo.Record, 0, numOfMessagesToSend)
 	for i := 1; i <= numOfMessagesToSend; i++ {
-		messages = append(messages, &kgo.Record{Topic: successTopic1, Value: []byte(strconv.Itoa(i))})
+		messages = append(messages, &kgo.Record{Topic: topic, Value: []byte(strconv.Itoa(i))})
 	}
 	client, err := kafkaclient.New([]string{broker}, kafkaclient.WithKafkaOptions(kgo.RequiredAcks(kgo.AllISRAcks())))
 	require.NoError(t, err)
+	defer client.Close()
 	_, err = client.Send(ctx, messages...)
 	require.NoError(t, err)
 
@@ -106,7 +109,7 @@ func TestKafkaComponent_Success(t *testing.T) {
 		}
 		return nil
 	}
-	component := newComponent(t, successTopic1, uniqueGroup(successTopic1), 3, 10, processorFunc)
+	component := newComponent(t, topic, uniqueGroup(topic), 3, 10, processorFunc)
 
 	// Run Patron with the kafka component
 	patronContext, patronCancel := context.WithCancel(context.Background())
@@ -138,7 +141,7 @@ func TestKafkaComponent_Success(t *testing.T) {
 
 	allSpans := traceExporter.GetSpans()
 
-	patronSpanName := successTopic1 + " process"
+	patronSpanName := topic + " process"
 	var patronSpans []tracetest.SpanStub
 	for _, span := range allSpans {
 		if span.Name == patronSpanName {
@@ -180,7 +183,8 @@ func assertMetricAbsent(t *testing.T, metrics []metricdata.Metrics, expectedName
 }
 
 func TestKafkaComponent_FailAllRetries(t *testing.T) {
-	require.NoError(t, createTopics(broker, failAllRetriesTopic2))
+	topic := uniqueTopic("failAllRetriesTopic2")
+	require.NoError(t, createTopics(t, broker, topic))
 	// Test parameters
 	numOfMessagesToSend := 10
 	errAtIndex := 7
@@ -208,7 +212,7 @@ func TestKafkaComponent_FailAllRetries(t *testing.T) {
 
 	numOfRetries := uint32(1)
 	batchSize := uint(1)
-	component := newComponent(t, failAllRetriesTopic2, uniqueGroup(failAllRetriesTopic2), numOfRetries, batchSize, processorFunc)
+	component := newComponent(t, topic, uniqueGroup(topic), numOfRetries, batchSize, processorFunc)
 
 	producer, err := kafkaclient.New([]string{broker}, kafkaclient.WithKafkaOptions(kgo.DisableIdempotentWrite()))
 	require.NoError(t, err)
@@ -217,7 +221,7 @@ func TestKafkaComponent_FailAllRetries(t *testing.T) {
 	msgs := make([]*kgo.Record, 0, numOfMessagesToSend)
 
 	for i := 1; i <= numOfMessagesToSend; i++ {
-		msgs = append(msgs, &kgo.Record{Topic: failAllRetriesTopic2, Value: []byte(strconv.Itoa(i))})
+		msgs = append(msgs, &kgo.Record{Topic: topic, Value: []byte(strconv.Itoa(i))})
 	}
 
 	_, err = producer.Send(context.Background(), msgs...)
@@ -245,7 +249,8 @@ func TestKafkaComponent_FailAllRetries(t *testing.T) {
 }
 
 func TestKafkaComponent_FailOnceAndRetry(t *testing.T) {
-	require.NoError(t, createTopics(broker, failAndRetryTopic2))
+	topic := uniqueTopic("failAndRetryTopic2")
+	require.NoError(t, createTopics(t, broker, topic))
 	// Test parameters
 	numOfMessagesToSend := 10
 
@@ -271,7 +276,7 @@ func TestKafkaComponent_FailOnceAndRetry(t *testing.T) {
 		}
 		return nil
 	}
-	component := newComponent(t, failAndRetryTopic2, uniqueGroup(failAndRetryTopic2), 1, 1, processorFunc)
+	component := newComponent(t, topic, uniqueGroup(topic), 1, 1, processorFunc)
 
 	// Send messages to the kafka topic
 	var producerWG sync.WaitGroup
@@ -282,7 +287,7 @@ func TestKafkaComponent_FailOnceAndRetry(t *testing.T) {
 		defer producer.Close()
 
 		for i := 1; i <= numOfMessagesToSend; i++ {
-			_, err := producer.Send(context.Background(), &kgo.Record{Topic: failAndRetryTopic2, Value: []byte(strconv.Itoa(i))})
+			_, err := producer.Send(context.Background(), &kgo.Record{Topic: topic, Value: []byte(strconv.Itoa(i))})
 			assert.NoError(t, err)
 		}
 		producerWG.Done()
@@ -362,7 +367,9 @@ func decodeString(data []byte, v any) error {
 	return nil
 }
 
-func createTopics(broker string, topics ...string) error {
+func createTopics(t *testing.T, broker string, topics ...string) error {
+	t.Helper()
+
 	cl, err := kgo.NewClient(kgo.SeedBrokers(broker))
 	if err != nil {
 		return err
@@ -370,15 +377,6 @@ func createTopics(broker string, topics ...string) error {
 	defer cl.Close()
 
 	adm := kadm.NewClient(cl)
-
-	for _, topic := range topics {
-		_, err := adm.DeleteTopics(context.Background(), topic)
-		if err != nil {
-			fmt.Printf("Warning: failed to delete topic %s: %v\n", topic, err)
-		}
-	}
-
-	time.Sleep(100 * time.Millisecond)
 
 	resp, err := adm.CreateTopics(context.Background(), 1, 1, nil, topics...)
 	if err != nil {
@@ -390,5 +388,40 @@ func createTopics(broker string, topics ...string) error {
 		}
 	}
 
-	return nil
+	t.Cleanup(func() {
+		cleanupClient, err := kgo.NewClient(kgo.SeedBrokers(broker))
+		if err != nil {
+			return
+		}
+		defer cleanupClient.Close()
+
+		_, _ = kadm.NewClient(cleanupClient).DeleteTopics(context.Background(), topics...)
+	})
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		meta, err := adm.Metadata(context.Background(), topics...)
+		if err == nil && topicsReady(meta.Topics, topics) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out waiting for topics %v metadata to become ready", topics)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func topicsReady(listed kadm.TopicDetails, topics []string) bool {
+	for _, topic := range topics {
+		detail, ok := listed[topic]
+		if !ok || detail.Err != nil || len(detail.Partitions) == 0 {
+			return false
+		}
+		for _, p := range detail.Partitions {
+			if p.Err != nil || p.Leader < 0 {
+				return false
+			}
+		}
+	}
+	return true
 }

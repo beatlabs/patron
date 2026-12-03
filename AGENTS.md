@@ -84,6 +84,8 @@ make help             # List all available targets
 - CI: `.github/workflows/ci.yml` — lint, format check, integration tests (excludes `examples` and `encoding/protobuf/test`), e2e example tests. Codecov enabled.
 - Prerequisites: golangci-lint v2.13.1. Install: `go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.13.1`.
 - Before pushing: run `make test`, `make lint`, and `make fmtcheck`. If the change touches integration-backed packages, infrastructure clients/components, examples/e2e behavior, Docker/dependency setup, or public runtime behavior, also run `make deps-start && make testint && make deps-stop`.
+- Parallel worktrees/agents share one `make deps-start` Docker Compose stack and can run `make testint` concurrently (each integration test isolates its own topics, queues, tables, keys, client IDs, or Valkey DB and cleans up via `t.Cleanup`). Do not run `make deps-stop` while sibling runs are active.
+- Writing new integration tests: never hardcode shared resource names or fixed loopback ports. Append a UUID suffix to topics, queues, tables, keys, and client IDs and delete them in `t.Cleanup`; bind local test servers to ephemeral ports (`:0`); use a random Valkey DB in `1..63` for tests that call `FlushDB`/`Purge` (keep DB `0` non-destructive); and wait for Kafka topic metadata readiness after creating topics under KRaft.
 - If `make deps-start` or integration tests fail because Docker or external services are unavailable, report the exact failure and do not claim the push is fully verified.
 
 ## Documentation and public API changes

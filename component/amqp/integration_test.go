@@ -9,6 +9,7 @@ import (
 	"os"
 	"testing"
 	"time"
+	"uuid"
 
 	patronamqp "github.com/beatlabs/patron/client/amqp"
 	"github.com/beatlabs/patron/correlation"
@@ -46,13 +47,16 @@ func init() {
 }
 
 const (
-	endpoint      = "amqp://bitnami:bitnami@localhost:5672/" //nolint:gosec
-	rabbitMQQueue = "rmq-test-queue"
-	missingQueue  = "rmq-missing-queue"
+	endpoint = "amqp://bitnami:bitnami@localhost:5672/" //nolint:gosec
 )
 
+func uniqueQueue(prefix string) string {
+	return prefix + "-" + uuid.New().String()
+}
+
 func TestRun(t *testing.T) {
-	require.NoError(t, createQueue())
+	queue := uniqueQueue("rmq-test-queue")
+	require.NoError(t, createQueue(t, queue))
 
 	// Setup tracing
 	t.Cleanup(func() { traceExporter.Reset() })
@@ -75,11 +79,11 @@ func TestRun(t *testing.T) {
 
 	reqCtx := correlation.ContextWithID(ctx, "123")
 
-	err = pub.Publish(reqCtx, "", rabbitMQQueue, false, false,
+	err = pub.Publish(reqCtx, "", queue, false, false,
 		amqp.Publishing{ContentType: "text/plain", Body: []byte(sent[0])})
 	require.NoError(t, err)
 
-	err = pub.Publish(reqCtx, "", rabbitMQQueue, false, false,
+	err = pub.Publish(reqCtx, "", queue, false, false,
 		amqp.Publishing{ContentType: "text/plain", Body: []byte(sent[1])})
 	require.NoError(t, err)
 
@@ -102,7 +106,7 @@ func TestRun(t *testing.T) {
 		}
 	}
 
-	cmp, err := New(endpoint, rabbitMQQueue, procFunc, WithStatsInterval(10*time.Millisecond))
+	cmp, err := New(endpoint, queue, procFunc, WithStatsInterval(10*time.Millisecond))
 	require.NoError(t, err)
 
 	chDone := make(chan struct{})
@@ -125,7 +129,7 @@ func TestRun(t *testing.T) {
 	assert.Len(t, spans, 2)
 
 	expectedSpan := tracetest.SpanStub{
-		Name:     "amqp rmq-test-queue",
+		Name:     "amqp " + queue,
 		SpanKind: trace.SpanKindConsumer,
 		Status: tracesdk.Status{
 			Code: codes.Ok,
@@ -143,9 +147,10 @@ func TestRun(t *testing.T) {
 }
 
 func TestProcessLoop_LogsStatsError(t *testing.T) {
-	require.NoError(t, createQueue())
+	queue := uniqueQueue("rmq-test-queue")
+	require.NoError(t, createQueue(t, queue))
 
-	cmp, err := New(endpoint, rabbitMQQueue, func(_ context.Context, _ Batch) {},
+	cmp, err := New(endpoint, queue, func(_ context.Context, _ Batch) {},
 		WithStatsInterval(10*time.Millisecond),
 		WithRetry(1, time.Millisecond),
 	)
@@ -157,7 +162,7 @@ func TestProcessLoop_LogsStatsError(t *testing.T) {
 		_ = sub.close()
 	})
 
-	cmp.queueCfg.queue = missingQueue
+	cmp.queueCfg.queue = uniqueQueue("rmq-missing-queue")
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
@@ -187,7 +192,9 @@ func captureAMQPIntegrationLogOutput(t *testing.T, fn func()) string {
 	return buf.String()
 }
 
-func createQueue() error {
+func createQueue(t *testing.T, queue string) error {
+	t.Helper()
+
 	conn, err := amqp.Dial(endpoint)
 	if err != nil {
 		return err
@@ -200,10 +207,26 @@ func createQueue() error {
 	}
 	defer func() { _ = channel.Close() }()
 
-	_, err = channel.QueueDeclare(rabbitMQQueue, true, false, false, false, nil)
+	_, err = channel.QueueDeclare(queue, true, false, false, false, nil)
 	if err != nil {
 		return err
 	}
+
+	t.Cleanup(func() {
+		cleanupConn, err := amqp.Dial(endpoint)
+		if err != nil {
+			return
+		}
+		defer func() { _ = cleanupConn.Close() }()
+
+		cleanupCh, err := cleanupConn.Channel()
+		if err != nil {
+			return
+		}
+		defer func() { _ = cleanupCh.Close() }()
+
+		_, _ = cleanupCh.QueueDelete(queue, false, false, false)
+	})
 
 	return nil
 }

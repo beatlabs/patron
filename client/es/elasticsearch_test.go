@@ -2,7 +2,6 @@ package es
 
 import (
 	"context"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -29,24 +28,15 @@ func TestNew(t *testing.T) {
 
 	responseMsg := `[{"acknowledged": true, "shards_acknowledged": true, "index": "test"}]`
 	ctx, indexName := context.Background(), "test_index"
-	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Add("X-Elastic-Product", "Elasticsearch")
 		_, err := w.Write([]byte(responseMsg))
 		assert.NoError(t, err)
 	}))
-	listenCfg := &net.ListenConfig{}
-	listener, err := listenCfg.Listen(context.Background(), "tcp", ":9200") //nolint:gosec
-	if err != nil {
-		t.Fatal(err)
-	}
-	ts.Listener = listener
-	ts.Start()
 	defer ts.Close()
 
-	host := "http://localhost:9200"
-
 	cfg := elasticsearch.Config{
-		Addresses: []string{host},
+		Addresses: []string{ts.URL},
 	}
 
 	version := "1.0.0"

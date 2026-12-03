@@ -4,8 +4,11 @@ package sql
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/beatlabs/patron/internal/test"
 	"github.com/beatlabs/patron/observability/trace"
@@ -61,8 +64,20 @@ func TestIntegration(t *testing.T) {
 	shutdownProvider, assertCollectMetrics := test.SetupMetrics(ctx, t)
 	defer shutdownProvider()
 
-	const query = "SELECT * FROM employee LIMIT 1"
-	const insertQuery = "INSERT INTO employee(name) value (?)"
+	tableName := "employee_" + strings.ReplaceAll(uuid.New().String(), "-", "_")
+	query := fmt.Sprintf("SELECT * FROM %s LIMIT 1", tableName)
+	insertQuery := fmt.Sprintf("INSERT INTO %s(name) value (?)", tableName)
+	createTableQuery := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s(id int NOT NULL AUTO_INCREMENT PRIMARY KEY,name VARCHAR(255) NOT NULL)", tableName)
+	dropTableQuery := "DROP TABLE IF EXISTS " + tableName
+
+	t.Cleanup(func() {
+		cleanupDB, err := Open("mysql", dsn)
+		if err != nil {
+			return
+		}
+		defer func() { _ = cleanupDB.Close(context.Background()) }()
+		_, _ = cleanupDB.Exec(context.Background(), dropTableQuery)
+	})
 
 	db, err := Open("mysql", dsn)
 	require.NoError(t, err)
@@ -89,7 +104,7 @@ func TestIntegration(t *testing.T) {
 	})
 
 	t.Run("db.Exec", func(t *testing.T) {
-		result, err := db.Exec(ctx, "CREATE TABLE IF NOT EXISTS employee(id int NOT NULL AUTO_INCREMENT PRIMARY KEY,name VARCHAR(255) NOT NULL)")
+		result, err := db.Exec(ctx, createTableQuery)
 		require.NoError(t, err)
 		count, err := result.RowsAffected()
 		require.NoError(t, err)

@@ -5,6 +5,7 @@ package sqs
 import (
 	"context"
 	"testing"
+	"uuid"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -38,11 +39,17 @@ func TestNewFromConfig(t *testing.T) {
 
 	assert.NotNil(t, client)
 
+	queueName := "test-queue-" + uuid.New().String()
 	out, err := client.CreateQueue(context.Background(), &sqs.CreateQueueInput{
-		QueueName: aws.String("test-queue"),
+		QueueName: aws.String(queueName),
 	})
 
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = client.DeleteQueue(context.Background(), &sqs.DeleteQueueInput{
+			QueueUrl: out.QueueUrl,
+		})
+	})
 
 	assert.NotEmpty(t, out.QueueUrl)
 	require.NoError(t, tracePublisher.ForceFlush(context.Background()))

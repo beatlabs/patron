@@ -5,6 +5,7 @@ package amqp
 import (
 	"context"
 	"testing"
+	"uuid"
 
 	"github.com/beatlabs/patron/internal/test"
 	"github.com/beatlabs/patron/observability/trace"
@@ -17,11 +18,11 @@ import (
 
 const (
 	endpoint = "amqp://bitnami:bitnami@localhost:5672/" //nolint:gosec
-	queue    = "rmq-test-v2-pub-queue"
 )
 
 func TestRun(t *testing.T) {
 	ctx := context.Background()
+	queue := "rmq-test-v2-pub-queue-" + uuid.New().String()
 
 	// Setup tracing
 	exp := tracetest.NewInMemoryExporter()
@@ -30,10 +31,11 @@ func TestRun(t *testing.T) {
 	shutdownProvider, collectMetrics := test.SetupMetrics(ctx, t)
 	defer shutdownProvider()
 
-	require.NoError(t, createQueue(endpoint, queue))
+	require.NoError(t, createQueue(t, endpoint, queue))
 
 	pub, err := New(endpoint)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = pub.Close() })
 
 	sent := "sent"
 
@@ -81,26 +83,41 @@ func TestRun(t *testing.T) {
 	require.NoError(t, conn.Close())
 }
 
-func createQueue(endpoint, queue string) error {
+func createQueue(t *testing.T, endpoint, queue string) error {
+	t.Helper()
+
 	conn, err := amqp.Dial(endpoint)
 	if err != nil {
 		return err
 	}
+	defer func() { _ = conn.Close() }()
 
 	channel, err := conn.Channel()
 	if err != nil {
 		return err
 	}
-
-	_, err = channel.QueueDelete(queue, false, false, false)
-	if err != nil {
-		return err
-	}
+	defer func() { _ = channel.Close() }()
 
 	_, err = channel.QueueDeclare(queue, true, false, false, false, nil)
 	if err != nil {
 		return err
 	}
+
+	t.Cleanup(func() {
+		cleanupConn, err := amqp.Dial(endpoint)
+		if err != nil {
+			return
+		}
+		defer func() { _ = cleanupConn.Close() }()
+
+		cleanupCh, err := cleanupConn.Channel()
+		if err != nil {
+			return
+		}
+		defer func() { _ = cleanupCh.Close() }()
+
+		_, _ = cleanupCh.QueueDelete(queue, false, false, false)
+	})
 
 	return nil
 }

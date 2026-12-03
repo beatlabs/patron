@@ -5,6 +5,7 @@ package redis
 import (
 	"context"
 	"testing"
+	"uuid"
 
 	"github.com/beatlabs/patron/observability/trace"
 	"github.com/redis/go-redis/v9"
@@ -25,7 +26,12 @@ func TestClient(t *testing.T) {
 
 	cl, err := New(&redis.Options{Addr: dsn})
 	require.NoError(t, err)
-	cmd := cl.Set(ctx, "key", "value", 0)
+	key := "key-" + uuid.New().String()
+	t.Cleanup(func() {
+		_ = cl.Del(context.Background(), key).Err()
+		_ = cl.Close()
+	})
+	cmd := cl.Set(ctx, key, "value", 0)
 	res, err := cmd.Result()
 	require.NoError(t, err)
 	assert.Equal(t, "OK", res)

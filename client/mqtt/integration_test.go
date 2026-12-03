@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/beatlabs/patron/internal/test"
 	"github.com/beatlabs/patron/observability/trace"
@@ -20,7 +21,6 @@ import (
 )
 
 const (
-	testTopic = "testTopic"
 	hiveMQURL = "tcp://localhost:1883"
 )
 
@@ -46,10 +46,15 @@ func TestPublish(t *testing.T) {
 		chDone <- struct{}{}
 	})
 
-	cmSub, err := createSubscriber(t, u, router)
+	suffix := uuid.New().String()
+	topic := "testTopic-" + suffix
+	subClientID := "test-subscriber-" + suffix
+	pubClientID := "test-publisher-" + suffix
+
+	cmSub, err := createSubscriber(t, u, router, topic, subClientID)
 	require.NoError(t, err)
 
-	cfg, err := DefaultConfig([]*url.URL{u}, "test-publisher")
+	cfg, err := DefaultConfig([]*url.URL{u}, pubClientID)
 	require.NoError(t, err)
 
 	pub, err := New(ctx, cfg)
@@ -60,7 +65,7 @@ func TestPublish(t *testing.T) {
 
 	msg := &paho.Publish{
 		QoS:     1,
-		Topic:   testTopic,
+		Topic:   topic,
 		Payload: payload,
 	}
 
@@ -76,7 +81,7 @@ func TestPublish(t *testing.T) {
 	expected := tracetest.SpanStub{
 		Name: "publish",
 		Attributes: []attribute.KeyValue{
-			attribute.String("topic", testTopic),
+			attribute.String("topic", topic),
 			attribute.String("client", "mqtt"),
 		},
 	}
@@ -97,14 +102,14 @@ func TestPublish(t *testing.T) {
 	assert.Equal(t, msg, gotPub)
 }
 
-func createSubscriber(t *testing.T, u *url.URL, router paho.Router) (*autopaho.ConnectionManager, error) {
+func createSubscriber(t *testing.T, u *url.URL, router paho.Router, topic, clientID string) (*autopaho.ConnectionManager, error) {
 	cfg := autopaho.ClientConfig{
 		BrokerUrls:       []*url.URL{u},
 		KeepAlive:        30,
 		ReconnectBackoff: autopaho.NewConstantBackoff(5 * time.Second),
 		ConnectTimeout:   1 * time.Second,
 		ClientConfig: paho.ClientConfig{
-			ClientID: "test-subscriber",
+			ClientID: clientID,
 			Router:   router,
 		},
 	}
@@ -123,7 +128,7 @@ func createSubscriber(t *testing.T, u *url.URL, router paho.Router) (*autopaho.C
 	_, err = cm.Subscribe(context.Background(), &paho.Subscribe{
 		Subscriptions: []paho.SubscribeOptions{
 			{
-				Topic: testTopic,
+				Topic: topic,
 				QoS:   1,
 			},
 		},

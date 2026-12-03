@@ -77,3 +77,66 @@ func TestSetupAndUseMetrics(t *testing.T) {
 
 	assert.Len(t, collectedMetrics.ScopeMetrics, 1)
 }
+
+func TestPrecomputedObserversEmitIdenticalAttributes(t *testing.T) {
+	prevCounter := cacheCounter
+	prevOnce := cacheOnce
+	prevProvider := otel.GetMeterProvider()
+
+	reader := metricsdk.NewManualReader()
+	provider := metricsdk.NewMeterProvider(metricsdk.WithReader(reader))
+	t.Cleanup(func() {
+		_ = provider.Shutdown(context.Background())
+		otel.SetMeterProvider(prevProvider)
+		cacheCounter = prevCounter
+		cacheOnce = prevOnce
+	})
+
+	otel.SetMeterProvider(provider)
+	cacheCounter = nil
+	cacheOnce = sync.OnceFunc(func() {
+		cacheCounter = patronmetric.Int64Counter(packageName, "cache.counter", "Number of cache calls.", "1")
+	})
+
+	ctx := context.Background()
+	typeAttr := attribute.String("cache.type", "lru")
+	useCaseAttr := UseCaseAttribute("users")
+
+	// Emit via legacy functions and via precomputed observers; both must aggregate into the same data points.
+	ObserveHit(ctx, typeAttr, useCaseAttr)
+	NewHitObserver(typeAttr, useCaseAttr).Observe(ctx)
+
+	ObserveMiss(ctx, typeAttr, useCaseAttr)
+	NewMissObserver(typeAttr, useCaseAttr).Observe(ctx)
+
+	ObserveEviction(ctx, typeAttr, useCaseAttr)
+	NewEvictionObserver(typeAttr, useCaseAttr).Observe(ctx)
+
+	rm := &metricdata.ResourceMetrics{}
+	require.NoError(t, reader.Collect(ctx, rm))
+	require.Len(t, rm.ScopeMetrics, 1)
+	require.Len(t, rm.ScopeMetrics[0].Metrics, 1)
+
+	sum, ok := rm.ScopeMetrics[0].Metrics[0].Data.(metricdata.Sum[int64])
+	require.True(t, ok)
+	require.Len(t, sum.DataPoints, 3)
+
+	got := make(map[string]int64, 3)
+	for _, dp := range sum.DataPoints {
+		statusVal, exists := dp.Attributes.Value(cacheStatusAttribute)
+		require.True(t, exists)
+		typeVal, exists := dp.Attributes.Value("cache.type")
+		require.True(t, exists)
+		assert.Equal(t, "lru", typeVal.AsString())
+		ucVal, exists := dp.Attributes.Value("cache.use_case")
+		require.True(t, exists)
+		assert.Equal(t, "users", ucVal.AsString())
+		got[statusVal.AsString()] = dp.Value
+	}
+
+	assert.Equal(t, map[string]int64{
+		"hit":   2,
+		"miss":  2,
+		"evict": 2,
+	}, got)
+}

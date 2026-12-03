@@ -11,9 +11,9 @@ import (
 	"math"
 	"net/http"
 	"runtime/debug"
-	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/beatlabs/patron/component/http/auth"
 	"github.com/beatlabs/patron/component/http/cache"
@@ -33,7 +33,64 @@ const (
 	appNameHeader           = "X-App-Name"
 	varyHeader              = "Vary"
 	maxResponsePayloadBytes = 64 * 1024 // 64 KB cap for error payload logging
+	minCompressionLevel     = -2        // flate.HuffmanOnly
+	maxCompressionLevel     = 9         // flate.BestCompression
+	compressionLevels       = maxCompressionLevel - minCompressionLevel + 1
 )
+
+var (
+	gzipWriterPools  [compressionLevels]sync.Pool
+	flateWriterPools [compressionLevels]sync.Pool
+)
+
+func compressionPoolIndex(level int) (int, bool) {
+	if level < minCompressionLevel || level > maxCompressionLevel {
+		return 0, false
+	}
+	return level - minCompressionLevel, true
+}
+
+func getGzipWriter(w io.Writer, level int) (*gzip.Writer, error) {
+	idx, ok := compressionPoolIndex(level)
+	if !ok {
+		return gzip.NewWriterLevel(w, level)
+	}
+	if gz, ok := gzipWriterPools[idx].Get().(*gzip.Writer); ok && gz != nil {
+		gz.Reset(w)
+		return gz, nil
+	}
+	return gzip.NewWriterLevel(w, level)
+}
+
+func putGzipWriter(gz *gzip.Writer, level int) {
+	idx, ok := compressionPoolIndex(level)
+	if !ok {
+		return
+	}
+	gz.Reset(io.Discard)
+	gzipWriterPools[idx].Put(gz)
+}
+
+func getFlateWriter(w io.Writer, level int) (*flate.Writer, error) {
+	idx, ok := compressionPoolIndex(level)
+	if !ok {
+		return flate.NewWriter(w, level)
+	}
+	if fl, ok := flateWriterPools[idx].Get().(*flate.Writer); ok && fl != nil {
+		fl.Reset(w)
+		return fl, nil
+	}
+	return flate.NewWriter(w, level)
+}
+
+func putFlateWriter(fl *flate.Writer, level int) {
+	idx, ok := compressionPoolIndex(level)
+	if !ok {
+		return
+	}
+	fl.Reset(io.Discard)
+	flateWriterPools[idx].Put(fl)
+}
 
 type responseWriter struct {
 	status              int
@@ -251,29 +308,41 @@ func ignore(ignoreRoutes []string, url string) bool {
 
 func parseAcceptEncoding(header string) (string, error) {
 	header = strings.TrimSpace(header)
-	if header == "" {
+	switch header {
+	case "":
+		return identityHeader, nil
+	case anythingHeader:
+		return anythingHeader, nil
+	case gzipHeader:
+		return gzipHeader, nil
+	case deflateHeader:
+		return deflateHeader, nil
+	case identityHeader:
 		return identityHeader, nil
 	}
 
-	if header == anythingHeader {
-		return anythingHeader, nil
-	}
-
-	weighted := make(map[float64]string)
+	bestAlg := ""
+	bestWeight := -1.0
 	identityExcluded := false
 	wildcardExcluded := false
 
-	algorithms := strings.Split(header, ",")
-	for _, a := range algorithms {
-		algAndWeight := strings.Split(a, ";")
-		algorithm := strings.ToLower(strings.TrimSpace(algAndWeight[0]))
-		if algorithm == "" {
+	rest := header
+	for rest != "" {
+		var entry string
+		entry, rest, _ = strings.Cut(rest, ",")
+
+		algPart, params, hasParams := strings.Cut(entry, ";")
+		algTrimmed := strings.TrimSpace(algPart)
+		if algTrimmed == "" {
 			continue
 		}
 
+		algorithm := normalizeEncoding(algTrimmed)
+
 		weight := 1.0
-		if len(algAndWeight) >= 2 {
-			weight = parseWeight(strings.TrimSpace(algAndWeight[1]))
+		if hasParams {
+			param, _, _ := strings.Cut(params, ";")
+			weight = parseWeight(strings.TrimSpace(param))
 		}
 
 		if weight == 0 {
@@ -290,11 +359,14 @@ func parseAcceptEncoding(header string) (string, error) {
 			continue
 		}
 
-		addWithWeight(weighted, weight, algorithm)
+		if weight > bestWeight {
+			bestWeight = weight
+			bestAlg = algorithm
+		}
 	}
 
-	if len(weighted) > 0 {
-		return selectByWeight(weighted)
+	if bestAlg != "" {
+		return bestAlg, nil
 	}
 
 	if identityExcluded || wildcardExcluded {
@@ -304,9 +376,18 @@ func parseAcceptEncoding(header string) (string, error) {
 	return identityHeader, nil
 }
 
-func addWithWeight(mapWeighted map[float64]string, weight float64, algorithm string) {
-	if _, ok := mapWeighted[weight]; !ok {
-		mapWeighted[weight] = algorithm
+func normalizeEncoding(s string) string {
+	switch {
+	case s == gzipHeader || strings.EqualFold(s, gzipHeader):
+		return gzipHeader
+	case s == deflateHeader || strings.EqualFold(s, deflateHeader):
+		return deflateHeader
+	case s == identityHeader || strings.EqualFold(s, identityHeader):
+		return identityHeader
+	case s == anythingHeader:
+		return anythingHeader
+	default:
+		return ""
 	}
 }
 
@@ -319,30 +400,17 @@ func notSupportedCompression(algorithm string) bool {
 // q is < 0 -> 0.0
 // q is > 1 -> 1.0.
 func parseWeight(qStr string) float64 {
-	qAndWeight := strings.Split(qStr, "=")
-	if len(qAndWeight) != 2 {
+	_, val, ok := strings.Cut(qStr, "=")
+	if !ok || strings.Contains(val, "=") {
 		return 1.0
 	}
 
-	parsedWeight, err := strconv.ParseFloat(strings.TrimSpace(qAndWeight[1]), 64)
-	if err != nil {
+	parsedWeight, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
+	if err != nil || math.IsNaN(parsedWeight) {
 		return 1.0
 	}
 
 	return math.Min(1.0, math.Max(0.0, parsedWeight))
-}
-
-func selectByWeight(weighted map[float64]string) (string, error) {
-	if len(weighted) == 0 {
-		return "", errors.New("no valid compression encoding accepted by client")
-	}
-
-	keys := make([]float64, 0, len(weighted))
-	for k := range weighted {
-		keys = append(keys, k)
-	}
-	sort.Float64s(keys)
-	return weighted[keys[len(keys)-1]], nil
 }
 
 // NewCompression initializes a compression middleware.
@@ -436,6 +504,8 @@ type dynamicCompressionResponseWriter struct {
 	statusCode    int
 	deflateLevel  int
 	headerWritten bool
+	writeErr      bool
+	closed        bool
 }
 
 func (w *dynamicCompressionResponseWriter) WriteHeader(statusCode int) {
@@ -460,7 +530,7 @@ func (w *dynamicCompressionResponseWriter) initWriter() {
 
 	switch w.Encoding {
 	case gzipHeader:
-		gz, err := gzip.NewWriterLevel(w.ResponseWriter, w.deflateLevel)
+		gz, err := getGzipWriter(w.ResponseWriter, w.deflateLevel)
 		if err != nil {
 			w.writer = w.ResponseWriter
 		} else {
@@ -470,7 +540,7 @@ func (w *dynamicCompressionResponseWriter) initWriter() {
 			addVaryHeader(w.Header(), encoding.AcceptEncodingHeader)
 		}
 	case deflateHeader:
-		fl, err := flate.NewWriter(w.ResponseWriter, w.deflateLevel)
+		fl, err := getFlateWriter(w.ResponseWriter, w.deflateLevel)
 		if err != nil {
 			w.writer = w.ResponseWriter
 		} else {
@@ -493,7 +563,10 @@ func (w *dynamicCompressionResponseWriter) initWriter() {
 
 func addVaryHeader(h http.Header, value string) {
 	for _, existing := range h.Values(varyHeader) {
-		for _, part := range strings.Split(existing, ",") {
+		rest := existing
+		for rest != "" {
+			var part string
+			part, rest, _ = strings.Cut(rest, ",")
 			if strings.EqualFold(strings.TrimSpace(part), value) {
 				return
 			}
@@ -507,16 +580,40 @@ func (w *dynamicCompressionResponseWriter) Write(data []byte) (int, error) {
 		w.initWriter()
 	}
 
-	return w.writer.Write(data)
+	n, err := w.writer.Write(data)
+	if err != nil {
+		w.writeErr = true
+	}
+	return n, err
 }
 
 func (w *dynamicCompressionResponseWriter) Close() error {
+	if w.closed {
+		return nil
+	}
+	w.closed = true
 	if !w.headerWritten && w.statusCode != 0 {
 		w.headerWritten = true
 		w.ResponseWriter.WriteHeader(w.statusCode)
 	}
-	if rc, ok := w.writer.(io.Closer); ok {
-		return rc.Close()
+	switch cw := w.writer.(type) {
+	case *gzip.Writer:
+		w.writer = nil
+		err := cw.Close()
+		if err == nil && !w.writeErr {
+			putGzipWriter(cw, w.deflateLevel)
+		}
+		return err
+	case *flate.Writer:
+		w.writer = nil
+		err := cw.Close()
+		if err == nil && !w.writeErr {
+			putFlateWriter(cw, w.deflateLevel)
+		}
+		return err
+	case io.Closer:
+		w.writer = nil
+		return cw.Close()
 	}
 	return nil
 }

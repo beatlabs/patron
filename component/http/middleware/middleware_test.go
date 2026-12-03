@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -732,6 +733,15 @@ func TestSelectEncoding(t *testing.T) {
 
 		{given: "deflate;q=0.5, gzip;q=-0.5", expected: deflateHeader},
 		{given: "deflate;q=0.5, gzip;q=1.5", expected: gzipHeader},
+		{given: "  gzip  ", expected: gzipHeader, optionalName: "trimmed single gzip"},
+		{given: "  deflate  ", expected: deflateHeader, optionalName: "trimmed single deflate"},
+		{given: "  identity  ", expected: identityHeader, optionalName: "trimmed single identity"},
+		{given: "  *  ", expected: anythingHeader, optionalName: "trimmed wildcard"},
+		{given: "GZIP", expected: gzipHeader, optionalName: "uppercase gzip"},
+		{given: "Deflate;q=0.8, GZIP;q=0.9", expected: gzipHeader, optionalName: "mixed case weighted"},
+		{given: "gzip;q=NaN, deflate;q=0.5", expected: gzipHeader, optionalName: "NaN weight defaults to 1.0"},
+		{given: "gzip;q=0.5=1, deflate;q=0.5", expected: gzipHeader, optionalName: "malformed weight defaults to 1.0"},
+		{given: "gzip;q=0.5;extra=1, deflate;q=0.4", expected: gzipHeader, optionalName: "extra semicolon param ignored"},
 	}
 
 	for _, tt := range tests {
@@ -792,83 +802,101 @@ func TestParseWeights(t *testing.T) {
 	}
 }
 
-func TestSelectByWeight(t *testing.T) {
-	tests := []struct {
-		name     string
-		given    map[float64]string
-		expected string
-		isErr    bool
-	}{
-		{
-			name:     "sorted map",
-			given:    map[float64]string{1.0: gzipHeader, 0.5: deflateHeader},
-			expected: gzipHeader,
-		},
-		{
-			name:     "not sorted map",
-			given:    map[float64]string{0.5: gzipHeader, 1.0: deflateHeader},
-			expected: deflateHeader,
-		},
-		{
-			name:     "empty weights map",
-			given:    map[float64]string{},
-			expected: "",
-			isErr:    true,
-		},
-	}
+func TestCompressionPoolReuseAndSafety(t *testing.T) {
+	t.Run("pooled gzip and deflate writers reuse cleanly across requests", func(t *testing.T) {
+		cm, err := NewCompression(gzip.DefaultCompression)
+		require.NoError(t, err)
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// when
-			selected, err := selectByWeight(tt.given)
+		for _, enc := range []string{gzipHeader, deflateHeader} {
+			for i := range 5 {
+				payload := fmt.Sprintf("request-payload-%s-%d-%s", enc, i, strings.Repeat("x", 128))
+				handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_, writeErr := w.Write([]byte(payload))
+					assert.NoError(t, writeErr)
+				})
 
-			// then
-			assert.Equal(t, tt.isErr, err != nil)
-			assert.Equal(t, tt.expected, selected)
-		})
-	}
-}
+				req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, "/reuse", nil)
+				require.NoError(t, reqErr)
+				req.Header.Set(encoding.AcceptEncodingHeader, enc)
 
-func TestAddWithWeight(t *testing.T) {
-	tests := []struct {
-		name        string
-		weightedMap map[float64]string
-		weight      float64
-		algorithm   string
-		expected    map[float64]string
-	}{
-		{
-			name:        middlewareEmptyTestCase,
-			weightedMap: map[float64]string{},
-			weight:      1.0,
-			algorithm:   gzipHeader,
-			expected:    map[float64]string{1.0: gzipHeader},
-		},
-		{
-			name:        "new",
-			weightedMap: map[float64]string{1.0: gzipHeader},
-			weight:      0.5,
-			algorithm:   deflateHeader,
-			expected:    map[float64]string{1.0: gzipHeader, 0.5: deflateHeader},
-		},
-		{
-			name:        "already exists",
-			weightedMap: map[float64]string{1.0: gzipHeader},
-			weight:      1.0,
-			algorithm:   deflateHeader,
-			expected:    map[float64]string{1.0: gzipHeader},
-		},
-	}
+				rc := httptest.NewRecorder()
+				cm(handler).ServeHTTP(rc, req)
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// when
-			addWithWeight(tt.weightedMap, tt.weight, tt.algorithm)
+				assert.Equal(t, enc, rc.Header().Get(encoding.ContentEncodingHeader))
 
-			// then
-			assert.Equal(t, tt.expected, tt.weightedMap)
-		})
-	}
+				var decompressed []byte
+				if enc == gzipHeader {
+					gr, grErr := gzip.NewReader(rc.Body)
+					require.NoError(t, grErr)
+					decompressed, err = io.ReadAll(gr)
+					require.NoError(t, err)
+					require.NoError(t, gr.Close())
+				} else {
+					fr := flate.NewReader(rc.Body)
+					decompressed, err = io.ReadAll(fr)
+					require.NoError(t, err)
+					require.NoError(t, fr.Close())
+				}
+				assert.Equal(t, payload, string(decompressed))
+			}
+		}
+	})
+
+	t.Run("double Close is safe and idempotent", func(t *testing.T) {
+		for _, enc := range []string{gzipHeader, deflateHeader} {
+			rc := httptest.NewRecorder()
+			dw := &dynamicCompressionResponseWriter{
+				ResponseWriter: rc,
+				Encoding:       enc,
+				deflateLevel:   gzip.DefaultCompression,
+			}
+			_, err := dw.Write([]byte("hello double close"))
+			require.NoError(t, err)
+			require.NoError(t, dw.Close())
+			require.NoError(t, dw.Close())
+		}
+	})
+
+	t.Run("failing write does not return dirty writer to pool", func(t *testing.T) {
+		for _, enc := range []string{gzipHeader, deflateHeader} {
+			dw := &dynamicCompressionResponseWriter{
+				ResponseWriter: &failWriter{},
+				Encoding:       enc,
+				deflateLevel:   gzip.DefaultCompression,
+			}
+			_, writeErr := dw.Write(bytes.Repeat([]byte("a"), 64*1024))
+			closeErr := dw.Close()
+			assert.True(t, writeErr != nil || closeErr != nil)
+			require.NoError(t, dw.Close())
+
+			// Subsequent request using the same compression level must still succeed cleanly.
+			rc := httptest.NewRecorder()
+			dw2 := &dynamicCompressionResponseWriter{
+				ResponseWriter: rc,
+				Encoding:       enc,
+				deflateLevel:   gzip.DefaultCompression,
+			}
+			const expected = "clean after error"
+			_, err := dw2.Write([]byte(expected))
+			require.NoError(t, err)
+			require.NoError(t, dw2.Close())
+
+			if enc == gzipHeader {
+				gr, grErr := gzip.NewReader(rc.Body)
+				require.NoError(t, grErr)
+				got, readErr := io.ReadAll(gr)
+				require.NoError(t, readErr)
+				require.NoError(t, gr.Close())
+				assert.Equal(t, expected, string(got))
+			} else {
+				fr := flate.NewReader(rc.Body)
+				got, readErr := io.ReadAll(fr)
+				require.NoError(t, readErr)
+				require.NoError(t, fr.Close())
+				assert.Equal(t, expected, string(got))
+			}
+		}
+	})
 }
 
 func TestIsConnectionReset(t *testing.T) {

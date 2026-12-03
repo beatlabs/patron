@@ -18,9 +18,9 @@ var (
 
 // Cache encapsulates a thread-safe fixed size LRU cache.
 type Cache[k comparable, v any] struct {
-	cache            *lru.Cache[k, v]
-	useCaseAttribute attribute.KeyValue
-	typeAttribute    attribute.KeyValue
+	cache   *lru.Cache[k, v]
+	hitOpt  cache.Observer
+	missOpt cache.Observer
 }
 
 // New returns a new LRU cache that can hold 'size' number of keys at a time.
@@ -37,27 +37,29 @@ func New[k comparable, v any](size int, useCase string) (*Cache[k, v], error) {
 // NewWithEvict returns a new LRU cache that can hold 'size' number of keys at a time.
 func NewWithEvict[k comparable, v any](size int, useCase string, onEvict func(k, v)) (*Cache[k, v], error) {
 	cache.SetupMetricsOnce()
+	useCaseAttr := cache.UseCaseAttribute(useCase)
+	evictOpt := cache.NewEvictionObserver(lruEvictAttribute, useCaseAttr)
 
 	chc, err := lru.NewWithEvict[k, v](size, func(key k, value v) {
 		if onEvict != nil {
 			onEvict(key, value)
 		}
-		cache.ObserveEviction(context.Background(), lruEvictAttribute, cache.UseCaseAttribute(useCase))
+		evictOpt.Observe(context.Background())
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	return newFunction(chc, lruEvictAttribute, cache.UseCaseAttribute(useCase)), nil
+	return newFunction(chc, lruEvictAttribute, useCaseAttr), nil
 }
 
 func newFunction[k comparable, v any](chc *lru.Cache[k, v], typeAttr attribute.KeyValue,
 	useCaseAttr attribute.KeyValue,
 ) *Cache[k, v] {
 	return &Cache[k, v]{
-		cache:            chc,
-		typeAttribute:    typeAttr,
-		useCaseAttribute: useCaseAttr,
+		cache:   chc,
+		hitOpt:  cache.NewHitObserver(typeAttr, useCaseAttr),
+		missOpt: cache.NewMissObserver(typeAttr, useCaseAttr),
 	}
 }
 
@@ -65,10 +67,10 @@ func newFunction[k comparable, v any](chc *lru.Cache[k, v], typeAttr attribute.K
 func (c *Cache[k, v]) Get(ctx context.Context, key k) (any, bool, error) {
 	value, ok := c.cache.Get(key)
 	if !ok {
-		cache.ObserveMiss(ctx, c.typeAttribute, c.useCaseAttribute)
+		c.missOpt.Observe(ctx)
 		return nil, false, nil
 	}
-	cache.ObserveHit(ctx, c.typeAttribute, c.useCaseAttribute)
+	c.hitOpt.Observe(ctx)
 	return value, true, nil
 }
 

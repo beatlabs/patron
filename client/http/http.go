@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/beatlabs/patron/correlation"
@@ -105,30 +106,80 @@ const (
 	encodingDeflate = "deflate"
 )
 
+var gzipReaderPool sync.Pool
+
+type emptyFlateReader struct{}
+
+func (emptyFlateReader) Read([]byte) (int, error) { return 0, io.EOF }
+func (emptyFlateReader) ReadByte() (byte, error)  { return 0, io.EOF }
+
 // joinedReadCloser closes both the decompressor and the underlying body so the
 // TCP connection is returned to the pool when the caller closes the response body.
 type joinedReadCloser struct {
-	io.Reader
+	reader       io.Reader
 	decompressor io.Closer
 	body         io.Closer
+	pooledGzip   *gzip.Reader
+	closed       bool
+}
+
+func (j *joinedReadCloser) Read(p []byte) (int, error) {
+	if j.closed || j.reader == nil {
+		return 0, io.ErrClosedPipe
+	}
+	return j.reader.Read(p)
 }
 
 func (j *joinedReadCloser) Close() error {
-	return errors.Join(j.decompressor.Close(), j.body.Close())
+	if j.closed {
+		return nil
+	}
+	j.closed = true
+
+	var err error
+	if j.decompressor != nil {
+		err = j.decompressor.Close()
+	}
+	var bodyErr error
+	if j.body != nil {
+		bodyErr = j.body.Close()
+	}
+	closeErr := errors.Join(err, bodyErr)
+
+	gr := j.pooledGzip
+	j.reader = nil
+	j.decompressor = nil
+	j.body = nil
+	j.pooledGzip = nil
+
+	if gr != nil && closeErr == nil {
+		// Detach the underlying response body reader before pooling without allocating a bufio.Reader.
+		_ = gr.Reset(emptyFlateReader{})
+		gzipReaderPool.Put(gr)
+	}
+
+	return closeErr
 }
 
 func decompress(hdr string, body io.ReadCloser) (io.ReadCloser, bool, error) {
 	switch hdr {
 	case encodingGzip:
-		gr, err := gzip.NewReader(body)
+		var gr *gzip.Reader
+		var err error
+		if pooled, ok := gzipReaderPool.Get().(*gzip.Reader); ok && pooled != nil {
+			gr = pooled
+			err = gr.Reset(body)
+		} else {
+			gr, err = gzip.NewReader(body)
+		}
 		if err != nil {
 			_ = body.Close()
 			return nil, false, err
 		}
-		return &joinedReadCloser{Reader: gr, decompressor: gr, body: body}, true, nil
+		return &joinedReadCloser{reader: gr, decompressor: gr, body: body, pooledGzip: gr}, true, nil
 	case encodingDeflate:
 		fr := flate.NewReader(body)
-		return &joinedReadCloser{Reader: fr, decompressor: fr, body: body}, true, nil
+		return &joinedReadCloser{reader: fr, decompressor: fr, body: body}, true, nil
 	default:
 		return body, false, nil
 	}

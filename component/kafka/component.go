@@ -551,10 +551,9 @@ func getCorrelationID(hh []kgo.RecordHeader) string {
 	return uuid.New().String()
 }
 
-type dedupKey struct {
+type topicPartition struct {
 	topic     string
 	partition int32
-	key       string
 }
 
 // deduplicateRecords takes a slice of records and de-duplicates based on the (Topic, Partition, Key) of those records.
@@ -563,17 +562,40 @@ type dedupKey struct {
 // partitions. This is the default behaviour from Kafka unless the Producer altered the partition hashing behaviour in
 // a nondeterministic way.
 func deduplicateRecords(records []*kgo.Record) []*kgo.Record {
-	latest := make(map[dedupKey]*kgo.Record, len(records))
-	for _, rec := range records {
-		if len(rec.Key) == 0 {
-			continue
-		}
-		latest[dedupKey{topic: rec.Topic, partition: rec.Partition, key: string(rec.Key)}] = rec
+	if len(records) == 0 {
+		return []*kgo.Record{}
 	}
 
-	deduplicated := make([]*kgo.Record, 0, len(records))
-	for _, rec := range records {
-		if len(rec.Key) == 0 || latest[dedupKey{topic: rec.Topic, partition: rec.Partition, key: string(rec.Key)}] == rec {
+	seen := make(map[topicPartition]map[string]struct{}, 1)
+	keep := make([]bool, len(records))
+	keptCount := 0
+
+	for i := len(records) - 1; i >= 0; i-- {
+		rec := records[i]
+		if len(rec.Key) == 0 {
+			keep[i] = true
+			keptCount++
+			continue
+		}
+
+		tp := topicPartition{topic: rec.Topic, partition: rec.Partition}
+		keys := seen[tp]
+		if keys == nil {
+			keys = make(map[string]struct{})
+			seen[tp] = keys
+		}
+
+		if _, exists := keys[string(rec.Key)]; exists {
+			continue
+		}
+		keys[string(rec.Key)] = struct{}{}
+		keep[i] = true
+		keptCount++
+	}
+
+	deduplicated := make([]*kgo.Record, 0, keptCount)
+	for i, rec := range records {
+		if keep[i] {
 			deduplicated = append(deduplicated, rec)
 		}
 	}

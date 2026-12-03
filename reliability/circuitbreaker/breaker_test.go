@@ -650,6 +650,52 @@ func BenchmarkCircuitBreaker_Execute(b *testing.B) {
 	}
 }
 
+func BenchmarkCircuitBreaker_ExecuteClosed(b *testing.B) {
+	set := Setting{
+		FailureThreshold:           uint(5),
+		RetryTimeout:               1 * time.Second,
+		RetrySuccessThreshold:      uint(1),
+		MaxRetryExecutionThreshold: 1,
+	}
+	cb, err := New(circuitBreakerName, set)
+	if err != nil {
+		b.Fatalf("failed to create circuit breaker: %v", err)
+	}
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := cb.Execute(ctx, testSuccessAction); err != nil {
+			b.Fatalf("unexpected execute error: %v", err)
+		}
+	}
+}
+
+func BenchmarkCircuitBreaker_ExecuteClosedParallel(b *testing.B) {
+	set := Setting{
+		FailureThreshold:           uint(5),
+		RetryTimeout:               1 * time.Second,
+		RetrySuccessThreshold:      uint(1),
+		MaxRetryExecutionThreshold: 1,
+	}
+	cb, err := New(circuitBreakerName, set)
+	if err != nil {
+		b.Fatalf("failed to create circuit breaker: %v", err)
+	}
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, err := cb.Execute(ctx, testSuccessAction); err != nil {
+				b.Errorf("unexpected execute error: %v", err)
+				return
+			}
+		}
+	})
+}
+
 func testSuccessAction() (any, error) {
 	return circuitBreakerName, nil
 }

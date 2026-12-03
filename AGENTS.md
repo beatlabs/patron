@@ -66,6 +66,8 @@ patron/
 make                  # Run tests (default)
 make test             # go test ./... -cover -race -timeout 60s
 make testint          # Integration tests (-tags=integration), needs `make deps-start`
+make bench            # Run Go benchmarks (BENCH_PKG, BENCH_FILTER, BENCH_COUNT, BENCH_TIME)
+make bench-smoke      # Run all benchmarks once (-benchtime=1x) as a smoke check
 make lint             # golangci-lint (requires v2.13.1 installed)
 make fmt              # go fmt
 make fmtcheck         # Check formatting (CI uses this)
@@ -79,6 +81,7 @@ make help             # List all available targets
 ## Build, test, and development workflows
 
 - Single test: `go test ./path/to/pkg -run ^TestName$ -v -race`. Integration: add `-tags=integration`.
+- Benchmarks & A/B comparison: run `make bench BENCH_COUNT=10 > old.txt` before and `> new.txt` after changes (with matching `BENCH_PKG`/`BENCH_FILTER`/`BENCH_TIME` flags and stable benchmark names), then compare with `benchstat old.txt new.txt`. Use `make bench-smoke` for a fast `-benchtime=1x` sanity check.
 - Test files: `*_test.go` (unit), `*_integration_test.go` (integration with `//go:build integration`).
 - goleak in `TestMain` for goroutine leak detection; testify `assert`/`require` for assertions.
 - CI: `.github/workflows/ci.yml` — lint, format check, integration tests (excludes `examples` and `encoding/protobuf/test`), e2e example tests. Codecov enabled.

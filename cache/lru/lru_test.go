@@ -132,23 +132,47 @@ func TestCacheOperations(t *testing.T) {
 }
 
 func BenchmarkCache_Set(b *testing.B) {
-	c, _ := NewWithEvict(b.N, "test", func(_, _ int) {})
+	const capacity = 1024
+	c, err := NewWithEvict(capacity, "test", func(_, _ int) {})
+	if err != nil {
+		b.Fatalf("failed to create cache: %v", err)
+	}
 	ctx := context.Background()
 
+	b.ReportAllocs()
+	i := 0
 	for b.Loop() {
-		c.Set(ctx, 1, 1) // nolint:errcheck
+		if err := c.Set(ctx, i%capacity, i); err != nil {
+			b.Fatalf("failed to set cache entry: %v", err)
+		}
+		i++
 	}
 }
 
 func BenchmarkCache_Get(b *testing.B) {
-	c, _ := NewWithEvict(b.N, "test", func(_, _ int) {})
+	const capacity = 1024
+	c, err := NewWithEvict(capacity, "test", func(_, _ int) {})
+	if err != nil {
+		b.Fatalf("failed to create cache: %v", err)
+	}
 	ctx := context.Background()
 
-	for i := 0; i < b.N; i++ {
-		c.Set(ctx, i, i) // nolint:errcheck
+	for i := range capacity {
+		if err := c.Set(ctx, i, i); err != nil {
+			b.Fatalf("failed to prewarm cache: %v", err)
+		}
 	}
 
+	b.ReportAllocs()
+	i := 0
 	for b.Loop() {
-		c.Get(ctx, 1) // nolint:errcheck
+		_, ok, err := c.Get(ctx, i%capacity)
+		if err != nil {
+			b.Fatalf("failed to get cache entry: %v", err)
+		}
+		if !ok {
+			b.Fatalf("expected cache hit for key %d", i%capacity)
+		}
+		i++
 	}
 }

@@ -18,9 +18,14 @@ func BenchmarkIndicesCreate(b *testing.B) {
 	b.ReportAllocs()
 
 	// Use a manual metrics reader to avoid exporter costs during the benchmark.
+	prevProvider := otel.GetMeterProvider()
 	read := metricsdk.NewManualReader()
 	provider := metricsdk.NewMeterProvider(metricsdk.WithReader(read))
 	otel.SetMeterProvider(provider)
+	b.Cleanup(func() {
+		otel.SetMeterProvider(prevProvider)
+		_ = provider.Shutdown(context.Background())
+	})
 
 	// Fake transport to avoid network I/O and isolate instrumentation overhead.
 	rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
@@ -43,8 +48,7 @@ func BenchmarkIndicesCreate(b *testing.B) {
 	ctx := context.Background()
 	queryBody := `{"mappings": {"_doc": {"properties": {"field1": {"type": "integer"}}}}}` //nolint:goconst
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		rsp, err := client.Indices.Create(
 			"bench_index",
 			client.Indices.Create.WithBody(strings.NewReader(queryBody)),
@@ -57,10 +61,6 @@ func BenchmarkIndicesCreate(b *testing.B) {
 			_ = rsp.Body.Close()
 		}
 	}
-	b.StopTimer()
-
-	// Shutdown provider outside of the measured section.
-	_ = provider.Shutdown(ctx)
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)

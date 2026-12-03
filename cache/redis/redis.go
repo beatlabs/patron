@@ -55,9 +55,10 @@ func (c *Cache) Set(ctx context.Context, key string, value any) error {
 	return c.rdb.Do(ctx, "set", key, value).Err()
 }
 
-// Purge evicts all keys present in the cache.
+// Purge evicts all keys in the configured Redis database using FLUSHDB.
+// Use a dedicated Redis database if other workloads share the same Redis server.
 func (c *Cache) Purge(ctx context.Context) error {
-	return c.rdb.FlushAll(ctx).Err()
+	return c.rdb.FlushDB(ctx).Err()
 }
 
 // Remove evicts a specific key from the cache.

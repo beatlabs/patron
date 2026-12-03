@@ -10,6 +10,9 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/metric"
+	metricsdk "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
@@ -301,11 +304,7 @@ func TestPublisher_Structure(t *testing.T) {
 }
 
 func TestObservePublish(t *testing.T) {
-	t.Parallel()
-
 	t.Run("does not panic on success", func(t *testing.T) {
-		t.Parallel()
-
 		ctx := context.Background()
 		exchange := "test-exchange"
 		start := time.Now()
@@ -316,8 +315,6 @@ func TestObservePublish(t *testing.T) {
 	})
 
 	t.Run("does not panic on error", func(t *testing.T) {
-		t.Parallel()
-
 		ctx := context.Background()
 		exchange := "test-exchange"
 		start := time.Now()
@@ -325,6 +322,55 @@ func TestObservePublish(t *testing.T) {
 		assert.NotPanics(t, func() {
 			observePublish(ctx, start, exchange, assert.AnError)
 		})
+	})
+
+	t.Run("records duration in milliseconds", func(t *testing.T) {
+		ctx := context.Background()
+		reader := metricsdk.NewManualReader()
+		provider := metricsdk.NewMeterProvider(metricsdk.WithReader(reader))
+		t.Cleanup(func() {
+			require.NoError(t, provider.Shutdown(ctx))
+		})
+
+		hist, err := provider.Meter(packageName).Float64Histogram(
+			"amqp.publish.duration",
+			metric.WithUnit("ms"),
+		)
+		require.NoError(t, err)
+
+		origHist := publishDurationMetrics
+		publishDurationMetrics = hist
+		t.Cleanup(func() { publishDurationMetrics = origHist })
+
+		start := time.Now().Add(-500 * time.Millisecond)
+		observePublish(ctx, start, "test-exchange", nil)
+
+		rm := &metricdata.ResourceMetrics{}
+		require.NoError(t, reader.Collect(ctx, rm))
+
+		var sum float64
+		var count uint64
+		var unit string
+		found := false
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				if m.Name == "amqp.publish.duration" {
+					h, ok := m.Data.(metricdata.Histogram[float64])
+					require.True(t, ok)
+					require.Len(t, h.DataPoints, 1)
+					sum = h.DataPoints[0].Sum
+					count = h.DataPoints[0].Count
+					unit = m.Unit
+					found = true
+				}
+			}
+		}
+
+		require.True(t, found, "expected amqp.publish.duration metric to be recorded")
+		assert.Equal(t, "ms", unit)
+		assert.Equal(t, uint64(1), count)
+		assert.GreaterOrEqual(t, sum, 500.0)
+		assert.Less(t, sum, 10000.0)
 	})
 }
 

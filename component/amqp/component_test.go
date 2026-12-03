@@ -146,6 +146,24 @@ func TestRun_WithRetryZero(t *testing.T) {
 	})
 }
 
+func TestRun_ReturnsSubscribeErrorWhenRetriesExhausted(t *testing.T) {
+	t.Parallel()
+
+	subscribeErr := errors.New("dial failed")
+	var attempts atomic.Int32
+
+	cmp, err := New(testURL, testQueue, func(_ context.Context, _ Batch) {}, WithRetry(2, time.Millisecond))
+	require.NoError(t, err)
+	cmp.subscribeFn = func() (subscription, error) {
+		attempts.Add(1)
+		return subscription{}, subscribeErr
+	}
+
+	err = cmp.Run(context.Background())
+	require.ErrorIs(t, err, subscribeErr)
+	assert.Equal(t, int32(3), attempts.Load())
+}
+
 func TestRun_RetrySleepRespectsContext(t *testing.T) {
 	t.Parallel()
 

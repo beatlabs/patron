@@ -114,7 +114,7 @@ func (tc *Publisher) Close() error {
 }
 
 func observePublish(ctx context.Context, start time.Time, exchange string, err error) {
-	publishDurationMetrics.Record(ctx, time.Since(start).Seconds(),
+	publishDurationMetrics.Record(ctx, float64(time.Since(start))/float64(time.Millisecond),
 		metric.WithAttributes(attribute.String("exchange", exchange), observability.StatusAttribute(err)))
 }
 

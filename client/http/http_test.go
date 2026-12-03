@@ -367,4 +367,39 @@ func TestDecompressUnit(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, msg, string(data))
 	})
+
+	t.Run("gzip double close and pooled reuse", func(t *testing.T) {
+		for i := range 5 {
+			payload := fmt.Sprintf("pooled-gzip-payload-%d", i)
+			var b bytes.Buffer
+			w := gzip.NewWriter(&b)
+			_, err := w.Write([]byte(payload))
+			require.NoError(t, err)
+			require.NoError(t, w.Close())
+
+			closeCount := 0
+			body := &closeTrackReadCloser{
+				Reader: &b,
+				onClose: func() {
+					closeCount++
+				},
+			}
+
+			rc, decompressed, err := decompress(encodingGzip, body)
+			require.NoError(t, err)
+			assert.True(t, decompressed)
+
+			data, err := io.ReadAll(rc)
+			require.NoError(t, err)
+			assert.Equal(t, payload, string(data))
+
+			require.NoError(t, rc.Close())
+			require.NoError(t, rc.Close())
+			assert.Equal(t, 1, closeCount)
+
+			buf := make([]byte, 4)
+			_, err = rc.Read(buf)
+			require.ErrorIs(t, err, io.ErrClosedPipe)
+		}
+	})
 }

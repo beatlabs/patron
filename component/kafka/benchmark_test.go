@@ -53,14 +53,20 @@ func makeBenchRecords(size int) []*kgo.Record {
 func verifyDeduplicatedRecords(b *testing.B, input, output []*kgo.Record) {
 	b.Helper()
 
-	wantLatest := make(map[dedupKey]int64)
+	type benchDedupKey struct {
+		topic     string
+		partition int32
+		key       string
+	}
+
+	wantLatest := make(map[benchDedupKey]int64)
 	wantUnkeyed := 0
 	for _, rec := range input {
 		if len(rec.Key) == 0 {
 			wantUnkeyed++
 			continue
 		}
-		wantLatest[dedupKey{topic: rec.Topic, partition: rec.Partition, key: string(rec.Key)}] = rec.Offset
+		wantLatest[benchDedupKey{topic: rec.Topic, partition: rec.Partition, key: string(rec.Key)}] = rec.Offset
 	}
 
 	wantLen := wantUnkeyed + len(wantLatest)
@@ -74,7 +80,7 @@ func verifyDeduplicatedRecords(b *testing.B, input, output []*kgo.Record) {
 			gotUnkeyed++
 			continue
 		}
-		k := dedupKey{topic: rec.Topic, partition: rec.Partition, key: string(rec.Key)}
+		k := benchDedupKey{topic: rec.Topic, partition: rec.Partition, key: string(rec.Key)}
 		if wantOffset, ok := wantLatest[k]; !ok || rec.Offset != wantOffset {
 			b.Fatalf("unexpected record for %+v: got offset %d, want %d", k, rec.Offset, wantOffset)
 		}

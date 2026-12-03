@@ -19,8 +19,9 @@ var (
 
 // Cache encapsulates a Redis-based caching mechanism.
 type Cache struct {
-	rdb              *redis.Client
-	useCaseAttribute attribute.KeyValue
+	rdb     *redis.Client
+	hitOpt  cache.Observer
+	missOpt cache.Observer
 }
 
 // New creates a cache returns a new Redis client that will be used as the cache store.
@@ -30,9 +31,11 @@ func New(opt *redis.Options, useCase string) (*Cache, error) {
 	if err != nil {
 		return nil, err
 	}
+	useCaseAttr := cache.UseCaseAttribute(useCase)
 	return &Cache{
-		rdb:              redisDB,
-		useCaseAttribute: cache.UseCaseAttribute(useCase),
+		rdb:     redisDB,
+		hitOpt:  cache.NewHitObserver(redisAttribute, useCaseAttr),
+		missOpt: cache.NewMissObserver(redisAttribute, useCaseAttr),
 	}, nil
 }
 
@@ -41,12 +44,12 @@ func (c *Cache) Get(ctx context.Context, key string) (any, bool, error) {
 	res, err := c.rdb.Do(ctx, "get", key).Result()
 	if err != nil {
 		if errors.Is(err, redis.Nil) { // cache miss
-			cache.ObserveMiss(ctx, redisAttribute, c.useCaseAttribute)
+			c.missOpt.Observe(ctx)
 			return nil, false, nil
 		}
 		return nil, false, err
 	}
-	cache.ObserveHit(ctx, redisAttribute, c.useCaseAttribute)
+	c.hitOpt.Observe(ctx)
 	return res, true, nil
 }
 

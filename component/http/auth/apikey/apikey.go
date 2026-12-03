@@ -33,14 +33,10 @@ func (a *Authenticator) Authenticate(req *http.Request) (bool, error) {
 		return false, nil
 	}
 
-	auth := strings.SplitN(headerVal, " ", 2)
-	if len(auth) != 2 {
+	scheme, key, ok := strings.Cut(headerVal, " ")
+	if !ok || !strings.EqualFold(scheme, "apikey") {
 		return false, nil
 	}
 
-	if strings.ToLower(auth[0]) != "apikey" {
-		return false, nil
-	}
-
-	return a.val.Validate(auth[1])
+	return a.val.Validate(key)
 }

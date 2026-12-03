@@ -87,7 +87,7 @@ services:
   valkey:
     image: valkey/valkey:9.2
     restart: always
-    command: ["valkey-server", "--bind", "0.0.0.0"]
+    command: ["valkey-server", "--bind", "0.0.0.0", "--databases", "64"]
     ports:
       - "6379:6379"
     volumes:

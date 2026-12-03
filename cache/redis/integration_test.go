@@ -4,8 +4,10 @@ package redis
 
 import (
 	"context"
+	"math/rand/v2"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
@@ -17,14 +19,17 @@ const (
 )
 
 func TestCache(t *testing.T) {
-	cache, err := New(&redis.Options{Addr: dsn}, "test")
+	db := rand.IntN(63) + 1 //nolint:gosec
+	cache, err := New(&redis.Options{Addr: dsn, DB: db}, "test")
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = cache.Close() })
 
-	key1 := "key1"
+	prefix := uuid.New().String() + ":"
+	key1 := prefix + "key1"
 	val1 := "value1"
-	key2 := "key2"
+	key2 := prefix + "key2"
 	val2 := "value2"
-	key3 := "key3"
+	key3 := prefix + "key3"
 	val3 := "value3"
 
 	ctx := context.Background()

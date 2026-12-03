@@ -5,6 +5,7 @@ package sns
 import (
 	"context"
 	"testing"
+	"uuid"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -38,11 +39,17 @@ func TestNewFromConfig(t *testing.T) {
 
 	assert.NotNil(t, client)
 
+	topicName := "test-topic-" + uuid.New().String()
 	out, err := client.CreateTopic(context.Background(), &sns.CreateTopicInput{
-		Name: aws.String("test-topic"),
+		Name: aws.String(topicName),
 	})
 
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = client.DeleteTopic(context.Background(), &sns.DeleteTopicInput{
+			TopicArn: out.TopicArn,
+		})
+	})
 
 	assert.NotEmpty(t, out.TopicArn)
 	require.NoError(t, tracePublisher.ForceFlush(context.Background()))

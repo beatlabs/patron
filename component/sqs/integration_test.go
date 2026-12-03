@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsConfig "github.com/aws/aws-sdk-go-v2/config"
@@ -46,7 +47,7 @@ func Test_SQS_Consume(t *testing.T) {
 		initMetrics()
 	})
 
-	const queueName = "test-sqs-consume"
+	queueName := "test-sqs-consume-" + uuid.New().String()
 	const correlationID = "123"
 
 	api, closeAPI, err := createSQSAPI(region, endpoint)
@@ -54,6 +55,11 @@ func Test_SQS_Consume(t *testing.T) {
 	t.Cleanup(closeAPI)
 	queue, err := createSQSQueue(api, queueName)
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = api.DeleteQueue(context.Background(), &sqs.DeleteQueueInput{
+			QueueUrl: aws.String(queue),
+		})
+	})
 
 	sent := sendMessage(t, api, correlationID, queue, "1", "2", "3")
 	traceExporter.Reset()

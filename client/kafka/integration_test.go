@@ -8,6 +8,7 @@ import (
 	"os"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/beatlabs/patron/internal/test"
 	"github.com/stretchr/testify/assert"
@@ -17,9 +18,9 @@ import (
 	"go.uber.org/goleak"
 )
 
-const (
-	clientTopic = "clientTopic"
-)
+func uniqueTopic() string {
+	return "clientTopic-" + uuid.New().String()
+}
 
 var brokers = []string{"127.0.0.1:9092"}
 
@@ -43,7 +44,8 @@ func TestNewProducer_Success(t *testing.T) {
 }
 
 func TestProducer_SendAsync_Close(t *testing.T) {
-	require.NoError(t, createTopics(brokers[0], clientTopic))
+	topic := uniqueTopic()
+	require.NoError(t, createTopics(t, brokers[0], topic))
 
 	ctx := context.Background()
 
@@ -54,7 +56,7 @@ func TestProducer_SendAsync_Close(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, p)
 	msg := &kgo.Record{
-		Topic:   clientTopic,
+		Topic:   topic,
 		Value:   []byte("TEST"),
 		Headers: []kgo.RecordHeader{{Key: "123", Value: []byte("123")}},
 	}
@@ -73,14 +75,15 @@ func TestProducer_SendAsync_Close(t *testing.T) {
 }
 
 func TestProducer_Send_Close(t *testing.T) {
-	require.NoError(t, createTopics(brokers[0], clientTopic))
+	topic := uniqueTopic()
+	require.NoError(t, createTopics(t, brokers[0], topic))
 
 	p, err := New(brokers, WithKafkaOptions(kgo.RequiredAcks(kgo.AllISRAcks())))
 	require.NoError(t, err)
 	assert.NotNil(t, p)
 
 	msg := &kgo.Record{
-		Topic: clientTopic,
+		Topic: topic,
 		Value: []byte("TEST"),
 	}
 	produced, err := p.Send(context.Background(), msg)
@@ -100,7 +103,7 @@ func TestProducer_Send_Failure(t *testing.T) {
 	p.client.Close()
 
 	msg := &kgo.Record{
-		Topic: clientTopic,
+		Topic: uniqueTopic(),
 		Value: []byte("TEST"),
 	}
 	produced, err := p.Send(context.Background(), msg)
@@ -109,18 +112,19 @@ func TestProducer_Send_Failure(t *testing.T) {
 }
 
 func TestProducer_SendBatch_Close(t *testing.T) {
-	require.NoError(t, createTopics(brokers[0], clientTopic))
+	topic := uniqueTopic()
+	require.NoError(t, createTopics(t, brokers[0], topic))
 
 	p, err := New(brokers, WithKafkaOptions(kgo.RequiredAcks(kgo.AllISRAcks())))
 	require.NoError(t, err)
 	assert.NotNil(t, p)
 
 	msg1 := &kgo.Record{
-		Topic: clientTopic,
+		Topic: topic,
 		Value: []byte("TEST1"),
 	}
 	msg2 := &kgo.Record{
-		Topic: clientTopic,
+		Topic: topic,
 		Value: []byte("TEST2"),
 	}
 	produced, err := p.Send(context.Background(), msg1, msg2)
@@ -129,7 +133,9 @@ func TestProducer_SendBatch_Close(t *testing.T) {
 	p.Close()
 }
 
-func createTopics(broker string, topics ...string) error {
+func createTopics(t *testing.T, broker string, topics ...string) error {
+	t.Helper()
+
 	cl, err := kgo.NewClient(kgo.SeedBrokers(broker))
 	if err != nil {
 		return err
@@ -137,12 +143,6 @@ func createTopics(broker string, topics ...string) error {
 	defer cl.Close()
 
 	adm := kadm.NewClient(cl)
-
-	for _, topic := range topics {
-		_, _ = adm.DeleteTopics(context.Background(), topic)
-	}
-
-	time.Sleep(100 * time.Millisecond)
 
 	resp, err := adm.CreateTopics(context.Background(), 1, 1, nil, topics...)
 	if err != nil {
@@ -154,5 +154,40 @@ func createTopics(broker string, topics ...string) error {
 		}
 	}
 
-	return nil
+	t.Cleanup(func() {
+		cleanupClient, err := kgo.NewClient(kgo.SeedBrokers(broker))
+		if err != nil {
+			return
+		}
+		defer cleanupClient.Close()
+
+		_, _ = kadm.NewClient(cleanupClient).DeleteTopics(context.Background(), topics...)
+	})
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		meta, err := adm.Metadata(context.Background(), topics...)
+		if err == nil && topicsReady(meta.Topics, topics) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out waiting for topics %v metadata to become ready", topics)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func topicsReady(listed kadm.TopicDetails, topics []string) bool {
+	for _, topic := range topics {
+		detail, ok := listed[topic]
+		if !ok || detail.Err != nil || len(detail.Partitions) == 0 {
+			return false
+		}
+		for _, p := range detail.Partitions {
+			if p.Err != nil || p.Leader < 0 {
+				return false
+			}
+		}
+	}
+	return true
 }

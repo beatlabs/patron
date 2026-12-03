@@ -3,6 +3,8 @@ package grpc
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -78,10 +80,25 @@ func TestCreate(t *testing.T) {
 	}
 }
 
+func freePort(t *testing.T) int {
+	t.Helper()
+
+	listenCfg := &net.ListenConfig{}
+	lis, err := listenCfg.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr, ok := lis.Addr().(*net.TCPAddr)
+	require.True(t, ok)
+	port := addr.Port
+	require.NoError(t, lis.Close())
+
+	return port
+}
+
 func TestComponent_Run_Unary(t *testing.T) {
 	t.Cleanup(func() { traceExporter.Reset() })
 
-	cmp, err := New(60000, WithReflection())
+	port := freePort(t)
+	cmp, err := New(port, WithReflection())
 	require.NoError(t, err)
 	examples.RegisterGreeterServer(cmp.Server(), &server{})
 	ctx, cnl := context.WithCancel(context.Background())
@@ -90,7 +107,7 @@ func TestComponent_Run_Unary(t *testing.T) {
 		assert.NoError(t, cmp.Run(ctx))
 		chDone <- struct{}{}
 	}()
-	conn, err := grpc.NewClient("localhost:60000", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(fmt.Sprintf("localhost:%d", port), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	c := examples.NewGreeterClient(conn)
 
@@ -165,7 +182,8 @@ func TestComponent_Run_Stream(t *testing.T) {
 	shutdownProvider, assertCollectMetrics := test.SetupMetrics(ctx, t)
 	defer shutdownProvider()
 
-	cmp, err := New(60000, WithReflection())
+	port := freePort(t)
+	cmp, err := New(port, WithReflection())
 	require.NoError(t, err)
 	examples.RegisterGreeterServer(cmp.Server(), &server{})
 	ctx, cnl := context.WithCancel(context.Background())
@@ -175,7 +193,7 @@ func TestComponent_Run_Stream(t *testing.T) {
 		chDone <- struct{}{}
 	}()
 
-	conn, err := grpc.NewClient("localhost:60000", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(fmt.Sprintf("localhost:%d", port), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	c := examples.NewGreeterClient(conn)
 
@@ -295,7 +313,8 @@ func (s *blockingStreamServer) SayHelloStream(_ *examples.HelloRequest, srv exam
 func TestComponent_Run_ShutdownTimeoutForcesStop(t *testing.T) {
 	t.Cleanup(func() { traceExporter.Reset() })
 
-	cmp, err := New(60002, WithShutdownTimeout(50*time.Millisecond))
+	port := freePort(t)
+	cmp, err := New(port, WithShutdownTimeout(50*time.Millisecond))
 	require.NoError(t, err)
 
 	started := make(chan struct{})
@@ -307,7 +326,7 @@ func TestComponent_Run_ShutdownTimeoutForcesStop(t *testing.T) {
 		runDone <- cmp.Run(ctx)
 	}()
 
-	conn, err := grpc.NewClient("localhost:60002", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(fmt.Sprintf("localhost:%d", port), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	defer func() { _ = conn.Close() }()
 

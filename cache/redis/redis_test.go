@@ -69,3 +69,17 @@ func TestCache_SetTTL(t *testing.T) {
 		assert.Equal(t, []any{"set", "key", "value", "px", int64(1)}, hook.args)
 	})
 }
+
+func TestCache_Purge(t *testing.T) {
+	c, err := New(&redis.Options{Addr: testRedisAddr}, "test")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		assert.NoError(t, c.Close())
+	})
+
+	hook := &captureHook{}
+	c.rdb.AddHook(hook)
+
+	require.NoError(t, c.Purge(context.Background()))
+	assert.Equal(t, []any{"flushdb"}, hook.args)
+}

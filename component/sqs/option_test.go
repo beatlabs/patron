@@ -136,6 +136,10 @@ func TestQueueStatsInterval(t *testing.T) {
 			args:        args{interval: 0},
 			expectedErr: "sqsAPI stats interval should be a positive value",
 		},
+		"negative interval duration": {
+			args:        args{interval: -time.Second},
+			expectedErr: "sqsAPI stats interval should be a positive value",
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {

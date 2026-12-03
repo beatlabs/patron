@@ -11,10 +11,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/beatlabs/patron/internal/test"
+	"github.com/beatlabs/patron/observability"
 	patrontrace "github.com/beatlabs/patron/observability/trace"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	tracesdk "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -253,6 +256,77 @@ func Test_batch_ACK(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_batch_ACK_NilFailureFieldsAndErrorMetric(t *testing.T) {
+	t.Cleanup(func() { traceExporter.Reset() })
+
+	prevProvider := otel.GetMeterProvider()
+	shutdownProvider, collectMetrics := test.SetupMetrics(context.Background(), t)
+	initMetrics()
+	t.Cleanup(func() {
+		shutdownProvider()
+		otel.SetMeterProvider(prevProvider)
+		initMetrics()
+	})
+
+	msg1 := createMessage(nil, "1")
+	msg2 := createMessage(nil, "2")
+
+	sqsAPI := &nilFailureFieldsSQSAPI{
+		failedEntries: []types.BatchResultErrorEntry{
+			{Id: msg1.Message().MessageId, Code: nil, Message: nil},
+			{Id: msg2.Message().MessageId, Code: aws.String("InternalError"), Message: nil},
+		},
+	}
+
+	btc := batch{
+		ctx: context.Background(),
+		queue: queue{
+			name: queueName,
+			url:  queueURL,
+		},
+		sqsAPI:   sqsAPI,
+		messages: []Message{msg1, msg2},
+	}
+
+	failed, err := btc.ACK()
+	require.NoError(t, err)
+	require.Len(t, failed, 2)
+
+	require.NoError(t, tracePublisher.ForceFlush(context.Background()))
+	spans := traceExporter.GetSpans()
+	require.Len(t, spans, 2)
+	test.AssertSpan(t, createStubSpan("123", "failed to ACK message"), spans[0])
+	test.AssertSpan(t, createStubSpan("123", "failed to ACK message"), spans[1])
+
+	collected := collectMetrics(1)
+	var foundErrorStatus bool
+	for _, m := range test.AllMetrics(collected) {
+		if m.Name != "sqs.message.counter" {
+			continue
+		}
+		sum, ok := m.Data.(metricdata.Sum[int64])
+		require.True(t, ok)
+		for _, dp := range sum.DataPoints {
+			val, ok := dp.Attributes.Value(observability.FailedAttribute.Key)
+			if ok && val == observability.FailedAttribute.Value && dp.Value == 2 {
+				foundErrorStatus = true
+			}
+		}
+	}
+	assert.True(t, foundErrorStatus, "expected failed batch ACK to record error status metric with count 2")
+}
+
+type nilFailureFieldsSQSAPI struct {
+	stubSQSAPI
+	failedEntries []types.BatchResultErrorEntry
+}
+
+func (s *nilFailureFieldsSQSAPI) DeleteMessageBatch(_ context.Context, _ *sqs.DeleteMessageBatchInput, _ ...func(*sqs.Options)) (*sqs.DeleteMessageBatchOutput, error) {
+	return &sqs.DeleteMessageBatchOutput{
+		Failed: s.failedEntries,
+	}, nil
 }
 
 func createMessage(sqsAPI API, id string) message {

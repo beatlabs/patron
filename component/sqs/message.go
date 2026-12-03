@@ -2,6 +2,7 @@ package sqs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -140,15 +141,17 @@ func (b batch) ACK() ([]Message, error) {
 	}
 
 	if len(output.Failed) > 0 {
-		observeMessageCount(b.ctx, b.queue.name, ackMessageState, nil, len(output.Failed))
 		failed := make([]Message, 0, len(output.Failed))
+		errs := make([]error, 0, len(output.Failed))
 		for _, fail := range output.Failed {
 			msg := msgMap[aws.ToString(fail.Id)]
-			failureErr := fmt.Errorf("failure code: %s message: %s", *fail.Code, *fail.Message)
+			failureErr := fmt.Errorf("failure code: %s message: %s", aws.ToString(fail.Code), aws.ToString(fail.Message))
+			errs = append(errs, failureErr)
 			patrontrace.SetSpanError(msg.Span(), "failed to ACK message", failureErr)
 			failed = append(failed, msg)
 			msg.Span().End()
 		}
+		observeMessageCount(b.ctx, b.queue.name, ackMessageState, errors.Join(errs...), len(output.Failed))
 		return failed, nil
 	}
 

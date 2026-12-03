@@ -35,6 +35,9 @@ jobs:
         env:
           GOFLAGS: -mod=vendor
 
+      - name: Benchmark smoke check
+        run: make bench-smoke
+
   integration-tests:
     name: Integration Tests
     runs-on: ubuntu-latest

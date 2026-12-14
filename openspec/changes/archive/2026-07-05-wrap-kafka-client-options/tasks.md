@@ -1,7 +1,7 @@
 ## 1. API Decision
 
 - [x] 1.1 Decide whether `client/kafka.New` will be a documented breaking change or whether a compatibility helper will be added.
-- [x] 1.2 Run GitNexus impact analysis for `client/kafka.New` before editing the constructor.
+- [x] 1.2 Run impact analysis for `client/kafka.New` before editing the constructor.
 
 ## 2. Kafka Option Implementation
 
@@ -28,4 +28,4 @@
 - [x] 5.2 Run `make test`.
 - [x] 5.3 Run `make lint`.
 - [x] 5.4 Run `make deps-start`, `make testint`, and `make deps-stop` if the implementation changes Kafka-backed behavior beyond constructor option wiring. Not required; implementation is constructor option wiring only.
-- [x] 5.5 Run GitNexus change detection before committing.
+- [x] 5.5 Review the changes before committing.

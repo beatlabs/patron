@@ -2,8 +2,8 @@ package middleware
 
 import (
 	"bytes"
-	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"errors"
 	"fmt"
 	"io"
@@ -33,8 +33,8 @@ const (
 	appNameHeader           = "X-App-Name"
 	varyHeader              = "Vary"
 	maxResponsePayloadBytes = 64 * 1024 // 64 KB cap for error payload logging
-	minCompressionLevel     = -2        // flate.HuffmanOnly
-	maxCompressionLevel     = 9         // flate.BestCompression
+	minCompressionLevel     = -2        // zlib.HuffmanOnly
+	maxCompressionLevel     = 9         // zlib.BestCompression
 	compressionLevels       = maxCompressionLevel - minCompressionLevel + 1
 )
 
@@ -71,19 +71,19 @@ func putGzipWriter(gz *gzip.Writer, level int) {
 	gzipWriterPools[idx].Put(gz)
 }
 
-func getFlateWriter(w io.Writer, level int) (*flate.Writer, error) {
+func getFlateWriter(w io.Writer, level int) (*zlib.Writer, error) {
 	idx, ok := compressionPoolIndex(level)
 	if !ok {
-		return flate.NewWriter(w, level)
+		return zlib.NewWriterLevel(w, level)
 	}
-	if fl, ok := flateWriterPools[idx].Get().(*flate.Writer); ok && fl != nil {
+	if fl, ok := flateWriterPools[idx].Get().(*zlib.Writer); ok && fl != nil {
 		fl.Reset(w)
 		return fl, nil
 	}
-	return flate.NewWriter(w, level)
+	return zlib.NewWriterLevel(w, level)
 }
 
-func putFlateWriter(fl *flate.Writer, level int) {
+func putFlateWriter(fl *zlib.Writer, level int) {
 	idx, ok := compressionPoolIndex(level)
 	if !ok {
 		return
@@ -324,7 +324,8 @@ func parseAcceptEncoding(header string) (string, error) {
 	bestAlg := ""
 	bestWeight := -1.0
 	identityExcluded := false
-	wildcardExcluded := false
+	wildcardWeight := -1.0
+	var gzipListed, deflateListed bool
 
 	rest := header
 	for rest != "" {
@@ -345,13 +346,18 @@ func parseAcceptEncoding(header string) (string, error) {
 			weight = parseWeight(strings.TrimSpace(param))
 		}
 
+		switch algorithm {
+		case anythingHeader:
+			wildcardWeight = weight
+			continue
+		case gzipHeader:
+			gzipListed = true
+		case deflateHeader:
+			deflateListed = true
+		case identityHeader:
+			identityExcluded = weight == 0
+		}
 		if weight == 0 {
-			switch algorithm {
-			case identityHeader:
-				identityExcluded = true
-			case anythingHeader:
-				wildcardExcluded = true
-			}
 			continue
 		}
 
@@ -365,11 +371,23 @@ func parseAcceptEncoding(header string) (string, error) {
 		}
 	}
 
+	// A wildcard only covers unlisted codings. Preserve the uncompressed
+	// fallback when identity is acceptable.
+	if wildcardWeight > 0 && wildcardWeight > bestWeight {
+		switch {
+		case !identityExcluded:
+			return anythingHeader, nil
+		case !gzipListed:
+			return gzipHeader, nil
+		case !deflateListed:
+			return deflateHeader, nil
+		}
+	}
 	if bestAlg != "" {
 		return bestAlg, nil
 	}
 
-	if identityExcluded || wildcardExcluded {
+	if identityExcluded || wildcardWeight == 0 {
 		return "", errors.New("no valid compression encoding accepted by client")
 	}
 
@@ -414,8 +432,7 @@ func parseWeight(qStr string) float64 {
 }
 
 // NewCompression initializes a compression middleware.
-// As per Section 3.5 of the HTTP/1.1 RFC, GZIP and Deflate compression methods are supported.
-// https://tools.ietf.org/html/rfc2616#section-14.3
+// It supports gzip and zlib-wrapped deflate (RFC 9110 §8.4.1) and preserves pre-encoded responses.
 func NewCompression(deflateLevel int, ignoreRoutes ...string) (Func, error) {
 	if deflateLevel < -2 || deflateLevel > 9 { // https://www.rfc-editor.org/rfc/rfc1950#page-6
 		return nil, fmt.Errorf("invalid compression level %d: want value in range [-2, 9]", deflateLevel)
@@ -528,6 +545,13 @@ func (w *dynamicCompressionResponseWriter) initWriter() {
 		w.statusCode = http.StatusOK
 	}
 
+	// Do not transform a representation already encoded by the handler.
+	if existing := w.Header().Get(encoding.ContentEncodingHeader); existing != "" && !strings.EqualFold(existing, identityHeader) {
+		w.writer = w.ResponseWriter
+		w.headerWritten = true
+		w.ResponseWriter.WriteHeader(w.statusCode)
+		return
+	}
 	switch w.Encoding {
 	case gzipHeader:
 		gz, err := getGzipWriter(w.ResponseWriter, w.deflateLevel)
@@ -604,7 +628,7 @@ func (w *dynamicCompressionResponseWriter) Close() error {
 			putGzipWriter(cw, w.deflateLevel)
 		}
 		return err
-	case *flate.Writer:
+	case *zlib.Writer:
 		w.writer = nil
 		err := cw.Close()
 		if err == nil && !w.writeErr {

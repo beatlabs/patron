@@ -29,7 +29,7 @@ Notes
 
 - Tracing: uses `otelhttp.NewTransport` under the hood; spans are created for outbound requests.
 - Correlation: adds the `X-Correlation-ID` header from request context automatically.
-- Decompression: if `Accept-Encoding` is set to `gzip` or `deflate`, response body is decompressed.
+- Decompression: response `Content-Encoding` selects gzip or zlib-wrapped deflate. HEAD, informational, 204 and 304 responses retain their encoding metadata without decoding.
 
 ## Options
 

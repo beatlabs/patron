@@ -2,8 +2,8 @@
 package http
 
 import (
-	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"errors"
 	"io"
 	"net/http"
@@ -54,6 +54,11 @@ func (tc *TracedClient) Do(req *http.Request) (*http.Response, error) {
 	rsp, err := tc.do(req)
 	if err != nil {
 		return rsp, err
+	}
+
+	// These responses can describe an encoded representation without carrying it.
+	if req.Method == http.MethodHead || rsp.StatusCode < 200 || rsp.StatusCode == http.StatusNoContent || rsp.StatusCode == http.StatusNotModified {
+		return rsp, nil
 	}
 
 	if hdr := rsp.Header.Get(encoding.ContentEncodingHeader); hdr != "" {
@@ -178,7 +183,10 @@ func decompress(hdr string, body io.ReadCloser) (io.ReadCloser, bool, error) {
 		}
 		return &joinedReadCloser{reader: gr, decompressor: gr, body: body, pooledGzip: gr}, true, nil
 	case encodingDeflate:
-		fr := flate.NewReader(body)
+		fr, err := zlib.NewReader(body)
+		if err != nil {
+			return nil, false, errors.Join(err, body.Close())
+		}
 		return &joinedReadCloser{reader: fr, decompressor: fr, body: body}, true, nil
 	default:
 		return body, false, nil

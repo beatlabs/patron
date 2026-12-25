@@ -2,8 +2,8 @@ package http
 
 import (
 	"bytes"
-	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"errors"
 	"fmt"
@@ -217,7 +217,7 @@ func TestDecompress(t *testing.T) {
 
 	ts3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		var b bytes.Buffer
-		cw, _ := flate.NewWriter(&b, 8)
+		cw, _ := zlib.NewWriterLevel(&b, 8)
 		_, err := cw.Write([]byte(msg))
 		if err != nil {
 			return
@@ -296,7 +296,7 @@ func TestTracedClient_Do_DecompressHeaders(t *testing.T) {
 				_, _ = cw.Write([]byte(msg))
 				_ = cw.Close()
 			case encodingDeflate:
-				cw, _ := flate.NewWriter(&b, 8)
+				cw, _ := zlib.NewWriterLevel(&b, 8)
 				_, _ = cw.Write([]byte(msg))
 				_ = cw.Close()
 			}
@@ -402,4 +402,30 @@ func TestDecompressUnit(t *testing.T) {
 			require.ErrorIs(t, err, io.ErrClosedPipe)
 		}
 	})
+}
+
+func TestBodylessResponseEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		status int
+	}{{http.MethodHead, 200}, {http.MethodGet, 304}, {http.MethodGet, 204}} {
+		t.Run(tc.method+strconv.Itoa(tc.status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+			cl, err := New()
+			require.NoError(t, err)
+			req, err := http.NewRequestWithContext(t.Context(), tc.method, srv.URL, nil)
+			require.NoError(t, err)
+			req.Header.Set("Accept-Encoding", "gzip")
+			rsp, err := cl.Do(req)
+			require.NoError(t, err)
+			require.NoError(t, rsp.Body.Close())
+			assert.Equal(t, tc.status, rsp.StatusCode)
+			assert.Equal(t, "gzip", rsp.Header.Get("Content-Encoding"))
+			assert.False(t, rsp.Uncompressed)
+		})
+	}
 }

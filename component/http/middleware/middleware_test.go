@@ -2,8 +2,8 @@ package middleware
 
 import (
 	"bytes"
-	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"errors"
 	"fmt"
@@ -674,6 +674,10 @@ func TestSelectEncoding(t *testing.T) {
 		{given: "", expected: "identity", optionalName: "is empty but present, only identity"},
 
 		{given: "*", expected: "*"},
+		{given: "identity;q=0, *;q=1", expected: gzipHeader},
+		{given: "*, gzip;q=0, identity;q=0", expected: deflateHeader},
+		{given: "*, gzip;q=0, deflate;q=0, identity;q=0", isErr: true},
+		{given: "*, gzip;q=0.5, deflate;q=0, identity;q=0", expected: gzipHeader},
 		{given: gzipHeader, expected: gzipHeader},
 		{given: deflateHeader, expected: deflateHeader},
 
@@ -832,7 +836,8 @@ func TestCompressionPoolReuseAndSafety(t *testing.T) {
 					require.NoError(t, err)
 					require.NoError(t, gr.Close())
 				} else {
-					fr := flate.NewReader(rc.Body)
+					fr, frErr := zlib.NewReader(rc.Body)
+					require.NoError(t, frErr)
 					decompressed, err = io.ReadAll(fr)
 					require.NoError(t, err)
 					require.NoError(t, fr.Close())
@@ -889,7 +894,8 @@ func TestCompressionPoolReuseAndSafety(t *testing.T) {
 				require.NoError(t, gr.Close())
 				assert.Equal(t, expected, string(got))
 			} else {
-				fr := flate.NewReader(rc.Body)
+				fr, frErr := zlib.NewReader(rc.Body)
+				require.NoError(t, frErr)
 				got, readErr := io.ReadAll(fr)
 				require.NoError(t, readErr)
 				require.NoError(t, fr.Close())
@@ -1088,5 +1094,24 @@ func Test_getOrSetCorrelationID(t *testing.T) {
 			assert.NotEmpty(t, getOrSetCorrelationID(tt.args.hdr))
 			assert.NotEmpty(t, tt.args.hdr[correlation.HeaderID][0])
 		})
+	}
+}
+
+func TestCompressionPreservesEncoding(t *testing.T) {
+	mw, err := NewCompression(1)
+	require.NoError(t, err)
+	for _, accept := range []string{"br, gzip", "br, identity"} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+		r.Header.Set("Accept-Encoding", accept)
+		mw(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Encoding", "br")
+			w.Header().Set("Content-Length", "3")
+			_, err := w.Write([]byte("abc"))
+			assert.NoError(t, err)
+		})).ServeHTTP(w, r)
+		assert.Equal(t, "br", w.Header().Get("Content-Encoding"))
+		assert.Equal(t, "3", w.Header().Get("Content-Length"))
+		assert.Equal(t, "abc", w.Body.String())
 	}
 }

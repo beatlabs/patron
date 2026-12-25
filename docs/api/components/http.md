@@ -47,7 +47,7 @@ Env overrides: `PATRON_HTTP_DEFAULT_PORT`, `PATRON_HTTP_READ_TIMEOUT`, `PATRON_H
 - `WithRoutes(routes...)`
 - `WithAliveCheck(func() AliveStatus)` (defaults to Alive)
 - `WithReadyCheck(func() ReadyStatus)` (defaults to Ready)
-- `WithDeflateLevel(level int)` (compression)
+- `WithDeflateLevel(level int)` configures gzip and zlib-wrapped deflate. Compression preserves pre-encoded responses and respects explicit exclusions when resolving `Accept-Encoding: *`.
 - `WithMiddlewares(mm ...)`
 - `WithProfiling(mm ...)` (adds `/debug/pprof/*`)
 - `WithProfilingMiddlewares(mm ...)` (adds `/debug/pprof/*` and applies middleware)

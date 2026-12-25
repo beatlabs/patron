@@ -2,6 +2,14 @@
 
 ## Next release
 
+### HTTP deflate uses zlib framing
+
+Previously, Patron sent and decoded raw DEFLATE streams for `Content-Encoding:
+deflate`. Both the HTTP client and compression middleware now use the zlib
+wrapper required by RFC 9110 §8.4.1.2. During a rolling upgrade, request only
+`gzip` until all clients and servers support the new framing. Update custom
+peers to use zlib before re-enabling `deflate`.
+
 ### Go 1.27 is now required
 
 Patron now requires Go 1.27 or newer. Upgrade your Go toolchain before updating Patron.

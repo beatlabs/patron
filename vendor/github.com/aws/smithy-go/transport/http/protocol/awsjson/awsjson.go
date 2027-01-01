@@ -12,8 +12,8 @@ import (
 	"github.com/aws/smithy-go"
 	internalerrors "github.com/aws/smithy-go/internal/errors"
 	internales "github.com/aws/smithy-go/internal/eventstream"
+	"github.com/aws/smithy-go/internal/serde"
 	internalsync "github.com/aws/smithy-go/internal/sync"
-	smithyio "github.com/aws/smithy-go/io"
 	"github.com/aws/smithy-go/traits"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	internaljson "github.com/aws/smithy-go/transport/http/protocol/internal/json"
@@ -84,7 +84,7 @@ func (p *Protocol) SerializeRequest(
 	if len(req.URL.Path) == 0 {
 		req.URL.Path = "/"
 	}
-	req.Header.Set("X-Amz-Target", fmt.Sprintf("%s.%s", p.serviceName, schema.ID().Name))
+	req.Header.Set("X-Amz-Target", p.serviceName+"."+schema.ID().Name)
 	if schema.IsInputEventStream() {
 		req.Header.Set("Content-Type", "application/vnd.amazon.eventstream")
 		return nil
@@ -105,7 +105,11 @@ func (p *Protocol) SerializeRequest(
 	}
 
 	ss := internaljson.NewShapeSerializer()
+	defer ss.Close()
 	in.Serialize(ss)
+	if err := serde.SerializationError(ss); err != nil {
+		return &smithy.SerializationError{Err: err}
+	}
 
 	sreq, err := req.SetStream(bytes.NewReader(ss.Bytes()))
 	if err != nil {
@@ -141,7 +145,7 @@ func (p *Protocol) DeserializeResponse(
 		return nil
 	}
 
-	buf, err := p.bufs.Get(resp.Body)
+	buf, err := p.bufs.Get(resp.Body, resp.ContentLength)
 	if err != nil {
 		return &smithy.DeserializationError{Err: err}
 	}
@@ -153,7 +157,9 @@ func (p *Protocol) DeserializeResponse(
 	}
 
 	sd := internaljson.NewShapeDeserializer(payload)
-	if err := out.Deserialize(sd); err != nil {
+	err = out.Deserialize(sd)
+	sd.Close()
+	if err != nil {
 		return &smithy.DeserializationError{Err: err}
 	}
 
@@ -201,21 +207,21 @@ func (p *Protocol) deserializeError(types *smithy.TypeRegistry, response *smithy
 	var headerCode string
 	headerCode = response.Header.Get("X-Amzn-ErrorType")
 
-	var buff [1024]byte
-	ringBuffer := smithyio.NewRingBuffer(buff[:])
-
-	body := io.TeeReader(errorBody, ringBuffer)
-	decoder := json.NewDecoder(body)
-	decoder.UseNumber()
-	bodyInfo, err := internaljson.GetProtocolErrorInfo(decoder)
-	if err != nil {
-		var snapshot bytes.Buffer
-		io.Copy(&snapshot, ringBuffer)
-		err = &smithy.DeserializationError{
-			Err:      fmt.Errorf("failed to decode response body, %w", err),
-			Snapshot: snapshot.Bytes(),
+	bodyInfo, ok := internaljson.UnmarshalProtocolErrorInfo(errorBuffer.Bytes())
+	if !ok {
+		decoder := json.NewDecoder(errorBody)
+		decoder.UseNumber()
+		info, err := internaljson.GetProtocolErrorInfo(decoder)
+		if err != nil {
+			read := errorBody.Size() - int64(errorBody.Len())
+			snapshot := serde.Snapshot(errorBuffer.Bytes()[:read])
+			err = &smithy.DeserializationError{
+				Err:      fmt.Errorf("failed to decode response body, %w", err),
+				Snapshot: snapshot,
+			}
+			return err
 		}
-		return err
+		bodyInfo = info
 	}
 
 	errorBody.Seek(0, io.SeekStart)

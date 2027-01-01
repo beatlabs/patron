@@ -3,6 +3,7 @@ package kgo
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -79,7 +80,7 @@ func (cl *Client) newSink(nodeID int32) *sink {
 
 // createReq returns a produceRequest from currently buffered records
 // and whether there are more records to create more requests immediately.
-func (s *sink) createReq(id int64, epoch int16) (*produceRequest, *kmsg.AddPartitionsToTxnRequest, bool) {
+func (s *sink) createReq(id int64, epoch int16, br *broker) (*produceRequest, *kmsg.AddPartitionsToTxnRequest, bool) {
 	tx890p2 := s.cl.producer.tx890p2.Load()
 
 	// produceMax is the highest Produce version we will let the broker dispatch
@@ -125,14 +126,14 @@ func (s *sink) createReq(id int64, epoch int16) (*produceRequest, *kmsg.AddParti
 		recBufsIdx = (recBufsIdx + 1) % len(s.recBufs)
 
 		recBuf.mu.Lock()
-		// A pending seq reset applies only to the first batch: stage
-		// nothing more until everything inflight finishes.
+		// With batches inflight, we stage nothing more if a seq reset
+		// is pending (it applies only to the first batch), if they went
+		// to another broker, or if our last response was an error.
 		if recBuf.failing ||
 			recBuf.merging ||
 			len(recBuf.batches) == recBuf.batchDrainIdx ||
-			recBuf.needSeqReset && recBuf.inflight != 0 ||
 			recBuf.inflightOnSink != nil && recBuf.inflightOnSink != s ||
-			recBuf.inflight != 0 && !recBuf.okOnSink {
+			recBuf.inflight != 0 && (recBuf.needSeqReset || recBuf.inflightOnBroker != br || !recBuf.okOnSink) {
 			recBuf.mu.Unlock()
 			continue
 		}
@@ -169,6 +170,7 @@ func (s *sink) createReq(id int64, epoch int16) (*produceRequest, *kmsg.AddParti
 		}
 
 		recBuf.inflightOnSink = s
+		recBuf.inflightOnBroker = br
 		recBuf.inflight++
 
 		recBuf.batchDrainIdx++
@@ -437,24 +439,20 @@ func (s *sink) produce(sem <-chan struct{}) bool {
 				defer s.recBufsMu.Unlock()
 				for _, recBuf := range s.recBufs {
 					recBuf.mu.Lock()
-					var failAll bool
+					var ctxErr error // this partition's first record's context error, which can differ by partition
 					if len(recBuf.batches) > 0 {
 						batch0 := recBuf.batches[0]
 						batch0.mu.Lock()
 						if batch0.canFailFromLoadErrs && (!batch0.unsureIfProduced || s.cl.cfg.allowIdempotentProduceCancellation) && len(batch0.records) > 0 {
 							r0 := batch0.records[0]
 							if rctx := r0.cancelingCtx(); rctx != nil {
-								select {
-								case <-rctx.Done():
-									failAll = true // we must not call failAllRecords here, because failAllRecords locks batches!
-								default:
-								}
+								ctxErr = rctx.Err()
 							}
 						}
 						batch0.mu.Unlock()
 					}
-					if failAll {
-						recBuf.failAllRecords(err)
+					if ctxErr != nil { // after unlocking batch0, because failAllRecords locks batches
+						recBuf.failAllRecords(&errProducerIDLoadFail{ctxErr})
 					}
 					recBuf.mu.Unlock()
 				}
@@ -464,6 +462,9 @@ func (s *sink) produce(sem <-chan struct{}) bool {
 			s.cl.cfg.logger.Log(LogLevelWarn, "unable to load producer ID, bumping client's buffered record load errors by 1 and retrying")
 			return true // whatever caused our produce, we did nothing, so keep going
 		case errors.Is(err, ErrClientClosed):
+			s.cl.failBufferedRecords(err)
+		case errors.Is(err, errEndTxnUnconfirmed):
+			s.cl.cfg.logger.Log(LogLevelWarn, "failing records buffered across EndTransaction because the last EndTransaction did not learn whether its commit or abort happened", "broker", logID(s.nodeID))
 			s.cl.failBufferedRecords(err)
 		default:
 			s.cl.cfg.logger.Log(LogLevelError, "fatal InitProducerID error, failing all buffered records", "broker", logID(s.nodeID), "err", err)
@@ -480,7 +481,10 @@ func (s *sink) produce(sem <-chan struct{}) bool {
 	// the request, otherwise we will create a request with the old
 	// sequence numbers using our new producer ID, which will then again
 	// fail with OOOSN.
-	req, txnReq, moreToDrain := s.createReq(id, epoch)
+	//
+	// Picked before createReq, which checks inflightOnBroker against it.
+	br, brErr := s.cl.brokerOrErr(s.cl.ctx, s.nodeID, errUnknownBroker)
+	req, txnReq, moreToDrain := s.createReq(id, epoch, br)
 	if txnReq != nil {
 		p := &s.cl.producer
 		defer func() {
@@ -524,19 +528,20 @@ func (s *sink) produce(sem <-chan struct{}) bool {
 	if txnReq != nil {
 		// txnReq can fail from:
 		// - TransactionAbortable
-		// - retry failure
+		// - the transaction coordinator being unavailable
 		// - auth failure
 		// - an abort while retrying CONCURRENT_TRANSACTIONS
 		// - producer id mapping / epoch errors
 		// The latter case can potentially recover with the kip logic
-		// we have defined in EndTransaction. Regardless, on failure
-		// here, all buffered records must fail.
+		// we have defined in EndTransaction. Unless we retry or abort
+		// below, all buffered records must fail.
 		batchesStripped, err := s.doTxnReq(req, txnReq)
 		if err != nil {
 			switch {
 			case errors.Is(err, ErrAborting):
 				return true // doTxnReq requeued the batches for the next drain
-			case isRetryableBrokerErr(err) || isDialNonTimeoutErr(err):
+			case isRetryableBrokerErr(err) || isDialNonTimeoutErr(err) || kerr.IsRetriable(err):
+				s.maybeTriggerBackoff(s.backoffSeq)
 				s.cl.bumpRepeatedLoadErr(err)
 				s.cl.cfg.logger.Log(LogLevelWarn, "unable to AddPartitionsToTxn due to retryable broker err, bumping client's buffered record load errors by 1 and retrying", "err", err)
 				s.cl.triggerUpdateMetadata(false, "attempting to refresh broker list due to failed AddPartitionsToTxn requests")
@@ -547,9 +552,8 @@ func (s *sink) produce(sem <-chan struct{}) bool {
 				// decrement inflight twice and could re-drain batches
 				// that are already in flight. Failing the producer ID
 				// delivers this error to all buffered records on the
-				// next drain. The error can be TransactionAbortable
-				// or InvalidProducerEpoch, both potentially
-				// recoverable in EndTransaction.
+				// next drain. The error can be TransactionAbortable,
+				// which is recoverable in EndTransaction.
 				//
 				// We do not fail all buffered records here,
 				// because that can lead to undesirable behavior
@@ -581,7 +585,7 @@ func (s *sink) produce(sem <-chan struct{}) bool {
 	produced = true
 
 	batches := req.batches.sliced()
-	s.doSequenced(req, func(br *broker, resp kmsg.Response, err error) {
+	s.doSequenced(req, br, brErr, func(br *broker, resp kmsg.Response, err error) {
 		s.handleReqResp(br, req, resp, err)
 		batches.eachOwnerLocked((*recBatch).decInflight)
 		<-sem
@@ -593,6 +597,8 @@ func (s *sink) produce(sem <-chan struct{}) bool {
 // are handled in order. We use this guarantee while in handleReqResp below.
 func (s *sink) doSequenced(
 	req *produceRequest,
+	br *broker,
+	brErr error,
 	promise func(*broker, kmsg.Response, error),
 ) {
 	wait := &seqResp{
@@ -610,9 +616,8 @@ func (s *sink) doSequenced(
 	if ctx == nil {
 		ctx = s.cl.ctx
 	}
-	br, err := s.cl.brokerOrErr(ctx, s.nodeID, errUnknownBroker)
-	if err != nil {
-		wait.err = err
+	if brErr != nil {
+		wait.err = brErr
 		close(wait.done)
 	} else {
 		br.do(ctx, req, func(resp kmsg.Response, err error) {
@@ -747,8 +752,18 @@ func (s *sink) issueTxnReq(
 	req *produceRequest,
 	txnReq *kmsg.AddPartitionsToTxnRequest,
 ) (stripped bool, fatalErr error) {
-	resp, err := txnReq.RequestWith(s.cl.ctx, s.cl)
+	// We send AddPartitionsToTxn once, and the sink retries. If RequestWith
+	// retried, an abort would not stop the retries: EndTransaction could
+	// return while RequestWith waits to retry, the retry would begin a new
+	// transaction, and the next commit could commit the aborted records.
+	ctx := context.WithValue(s.cl.ctx, noShardRetryCtx, true)
+	resp, err := txnReq.RequestWith(ctx, s.cl)
 	if err != nil {
+		// A Kafka error is from FindCoordinator. After a Kafka error or
+		// a dial error, we did not write the request.
+		if _, ok := errors.AsType[*kerr.Error](err); !ok && !isAnyDialErr(err) {
+			s.cl.producer.addUnconfirmed.Store(true)
+		}
 		return false, err
 	}
 
@@ -764,7 +779,14 @@ func (s *sink) issueTxnReq(
 			// the subsequent produce fails with the same abortable
 			// error, and the record promises carry it to the user (who
 			// then aborts; recovery happens via EndTransaction).
-			if err := kerr.ErrorForCode(partition.ErrorCode); err != nil && err != kerr.TransactionAbortable {
+			err := kerr.ErrorForCode(partition.ErrorCode)
+			// INVALID_PRODUCER_EPOCH is Kafka's fence below v2, and we
+			// treat INVALID_PRODUCER_EPOCH as PRODUCER_FENCED, as Java
+			// does.
+			if errors.Is(err, kerr.InvalidProducerEpoch) {
+				err = kerr.ProducerFenced
+			}
+			if err != nil && err != kerr.TransactionAbortable {
 				// An errored partition that we did not ask to add must
 				// not strip a batch nor fail the producer ID: it could
 				// name a partition added by an earlier request of this
@@ -783,6 +805,13 @@ func (s *sink) issueTxnReq(
 				if !kerr.IsRetriable(err) && !errors.Is(err, kerr.OperationNotAttempted) {
 					fatalErr = err // auth err, etc
 					continue
+				}
+
+				// Kafka can return these errors after adding the
+				// partition.
+				switch err {
+				case kerr.CoordinatorNotAvailable, kerr.NotCoordinator, kerr.CoordinatorLoadInProgress:
+					s.cl.producer.addUnconfirmed.Store(true)
 				}
 
 				batch, ok := topicBatches[partition.Partition]
@@ -840,6 +869,14 @@ func (s *sink) firstRespCheck(idempotent bool, version int16) {
 // handleReqClientErr is called when the client errors before receiving a
 // produce response.
 func (s *sink) handleReqClientErr(req *produceRequest, err error) {
+	// A record's context ended. Nothing is wrong with the broker, so we
+	// retry the other batches without a metadata update.
+	if isContextErr(err) {
+		s.cl.cfg.logger.Log(LogLevelDebug, "produce request failed with a context error, retrying without a metadata update", "broker", logID(s.nodeID), "err", err)
+		s.handleRetryBatches(req.batches, nil, req.backoffSeq, false, false, "produce request failed with a context error")
+		return
+	}
+
 	switch {
 	default:
 		s.cl.cfg.logger.Log(LogLevelWarn, "random error while producing, requeueing unattempted request", "broker", logID(s.nodeID), "err", err)
@@ -859,14 +896,23 @@ func (s *sink) handleReqClientErr(req *produceRequest, err error) {
 	case errors.Is(err, ErrClientClosed):
 		s.cl.failBufferedRecords(ErrClientClosed)
 
-	case errors.Is(err, errBrokerTooOld), errors.Is(err, errUnknownRequestKey):
+	case errors.Is(err, errBrokerTooOld), errors.Is(err, errUnknownRequestKey), errors.Is(err, errRequestTooLarge):
 		// The broker cannot take any produce request we can build
 		// (e.g., we are pinned below Kafka 4.0's minimum produce
 		// version), and retrying cannot change that. We never wrote
 		// the request, so we fail what we can fail safely; anything
 		// that may have been produced by an earlier attempt goes
 		// through the normal retry path.
-		s.cl.cfg.logger.Log(LogLevelError, "broker cannot handle any produce request we can issue, failing records", "broker", logID(s.nodeID), "err", err)
+		//
+		// A request is over BrokerMaxWriteBytes only if a batch is
+		// larger as written than as built (see tryAddBatch). No
+		// request can take that batch to this broker, so the records
+		// fail with the error a broker gives for a batch that is too
+		// large.
+		if errors.Is(err, errRequestTooLarge) {
+			err = fmt.Errorf("%w: %w", kerr.MessageTooLarge, err)
+		}
+		s.cl.cfg.logger.Log(LogLevelError, "unable to issue a produce request that the broker can handle, failing records", "broker", logID(s.nodeID), "err", err)
 		req.batches.eachOwnerLocked(func(batch seqRecBatch) {
 			if !batch.isOwnersFirstBatch() || batch.owner.sink != s {
 				return
@@ -875,7 +921,7 @@ func (s *sink) handleReqClientErr(req *produceRequest, err error) {
 				batch.owner.failAllRecords(err)
 			}
 		})
-		s.handleRetryBatches(req.batches, nil, req.backoffSeq, true, false, "produce request failed with a version error")
+		s.handleRetryBatches(req.batches, nil, req.backoffSeq, true, false, "produce request failed before it was written")
 	}
 }
 
@@ -1198,7 +1244,12 @@ func (s *sink) handleReqRespBatch(
 		// epoch rather than resending under its old one (see tryAddBatch).
 		batch.pinned = false
 
-		if batch.owner.lastAckedOffset >= 0 && rp.LogStartOffset > batch.owner.lastAckedOffset {
+		// A transactional producer cannot reload its producer ID
+		// mid-transaction: the reload's InitProducerID aborts the open
+		// transaction and what the transaction already produced, and
+		// later produces would join a new transaction. The producer ID
+		// is failed below instead.
+		if s.cl.cfg.txnID == nil && batch.owner.lastAckedOffset >= 0 && rp.LogStartOffset > batch.owner.lastAckedOffset {
 			s.cl.cfg.logger.Log(LogLevelInfo, "partition prefix truncation to after our last produce caused the broker to forget us; no loss occurred, bumping producer epoch and resetting sequence numbers",
 				"broker", logID(s.nodeID),
 				"topic", topic,
@@ -1514,6 +1565,12 @@ func (s *sink) addRecBuf(add *recBuf) {
 	add.clearFailing()
 }
 
+func (s *sink) empty() bool {
+	s.recBufsMu.Lock()
+	defer s.recBufsMu.Unlock()
+	return len(s.recBufs) == 0
+}
+
 // removeRecBuf removes a record buffer from a sink. Removing a buffer that
 // is not in the sink is a no-op: a recreated topic's buffers are removed
 // when the recreation is detected and again when the topic is purged.
@@ -1587,6 +1644,12 @@ type recBuf struct {
 	// finishing, we would allow requests to finish out of order:
 	// handleSeqResps works per sink, not across sinks.
 	inflightOnSink *sink
+	// The broker our inflight requests went to. A broker replaced for a
+	// new host, port, or rack is stopped after the sink sees the new
+	// broker, and Kafka could read a request on the new connection before
+	// ours on the old and answer OUT_OF_ORDER_SEQUENCE_NUMBER, which we
+	// treat as data loss, so createReq waits them out.
+	inflightOnBroker *broker
 	// We only want to allow more than 1 inflight on a sink *if* we are
 	// currently receiving successful responses. Unimportantly, this allows
 	// us to save resources if the broker is having a problem or just
@@ -1762,6 +1825,9 @@ func (recBuf *recBuf) bufferRecord(pr promisedRec, abortOnNewBatch bool) bool {
 			return true
 		}
 
+		if recBuf.cl.cfg.recordTimeout > 0 {
+			newBatch.bufferedAt = time.Now()
+		}
 		recBuf.batches = append(recBuf.batches, newBatch)
 	}
 
@@ -1831,9 +1897,10 @@ func (recBuf *recBuf) unlingerAndManuallyDrain() {
 // Partition load errors are generally temporary (leader/listener/replica not
 // available, or a metadata response from an out of date broker that is
 // missing a partition we know about), and this try bump is not expected to do
-// much. Records are failed only once a bound trips: the record timeout or
-// retry limit, or for unknown-partition style errors (including a metadata
-// response missing the partition), the unknown fail limit.
+// much. Records can fail immediately on an error that is neither a network
+// error nor retryable, and otherwise only once a bound trips: the record
+// timeout or retry limit, or for unknown-partition style errors (including a
+// metadata response missing the partition), the unknown fail limit.
 func (recBuf *recBuf) bumpRepeatedLoadErr(err error) {
 	recBuf.mu.Lock()
 	defer recBuf.mu.Unlock()
@@ -1850,8 +1917,8 @@ func (recBuf *recBuf) bumpRepeatedLoadErr(err error) {
 	var (
 		canFail        = !recBuf.cl.idempotent() || recBuf.cl.cfg.allowIdempotentProduceCancellation || (batch0.canFailFromLoadErrs && !batch0.unsureIfProduced) // we can only fail if we are not idempotent, cancellation is allowed, or if we have no outstanding requests
 		batch0Fail     = batch0.maybeFailErr(&recBuf.cl.cfg) != nil                                                                                              // timeout, retries, or aborting
-		netErr         = isRetryableBrokerErr(err) || isDialNonTimeoutErr(err)                                                                                   // we can fail if this is *not* a network error
-		retryableErr   = kerr.IsRetriable(err) || errors.Is(err, errMissingMetadataPartition)                                                                    // we fail if this is not a retryable error (missing-metadata-partition retries like unknown topic),
+		netErr         = isNetworkErr(err)                                                                                                                       // we can fail if this is *not* a network error
+		retryableErr   = isRetryableMetadataErr(err)                                                                                                             // we fail if this is not a retryable error (missing-metadata-partition retries like unknown topic),
 		isUnknownLimit = recBuf.checkUnknownFailLimit(err)                                                                                                       // or if it is, but it is an unknown topic error and we are at our limit
 
 		willFail = canFail && (batch0Fail || !netErr && (!retryableErr || retryableErr && isUnknownLimit))
@@ -1873,6 +1940,9 @@ func (recBuf *recBuf) bumpRepeatedLoadErr(err error) {
 	)
 
 	if willFail {
+		if recBuf.cl.producer.isAborting() {
+			err = ErrAborting
+		}
 		recBuf.failAllRecords(err)
 	}
 }
@@ -1911,7 +1981,7 @@ func (recBuf *recBuf) failAllRecords(err error) {
 	for _, batch := range recBuf.batches {
 		// We need to guard our clearing of records against a
 		// concurrent produceRequest's write, which can have this batch
-		// buffered wile we are failing.
+		// buffered while we are failing.
 		//
 		// We do not need to worry about concurrent recBuf
 		// modifications to this batch because the recBuf is already
@@ -1992,6 +2062,13 @@ type recBatch struct {
 	owner *recBuf // who owns us
 
 	tries atomic.Int64 // how many times this batch has been sent, or should have been sent but requests leading up to it failed (metadata, add partitions to txn, etc)
+
+	// When the batch's first record was buffered; zero unless
+	// RecordDeliveryTimeout is set. When StreamingCompression merges batches,
+	// the merged batch keeps the first source batch's time, and a tail split
+	// from a source keeps that source's time. isTimedOut measures from this
+	// because the caller can set a record's Timestamp to any time.
+	bufferedAt time.Time
 
 	// Once this batch is actually selected to be sent in a produce request,
 	// we freeze it. No more records can be added.
@@ -2095,8 +2172,7 @@ func (b *recBatch) maybeFailErr(cfg *cfg) error {
 	return nil
 }
 
-func (b *recBatch) v0wireLength() int32 { return b.v1wireLength - 8 } // no timestamp
-func (b *recBatch) batchLength() int32  { return b.wireLength - 4 }   // no length prefix
+func (b *recBatch) batchLength() int32 { return b.wireLength - 4 } // no length prefix
 func (b *recBatch) flexibleWireLength() int32 { // uvarint length prefix
 	batchLength := b.batchLength()
 	return int32(kbin.UvarintLen(uvar32(batchLength))) + batchLength
@@ -2111,7 +2187,7 @@ func (b *recBatch) appendRecord(pr promisedRec, nums recordNumbers) {
 	b.wireLength += nums.wireLength()
 	b.v1wireLength += messageSet1Length(pr.Record)
 	if len(b.records) == 0 {
-		b.firstTimestamp = pr.Timestamp.UnixNano() / 1e6
+		b.firstTimestamp = pr.Timestamp.UnixMilli()
 	} else if nums.tsDelta > b.maxTimestampDelta {
 		b.maxTimestampDelta = nums.tsDelta
 	}
@@ -2171,12 +2247,12 @@ func (b *recBatch) isOwnersFirstBatch() bool {
 	return len(b.owner.batches) > 0 && b.owner.batches[0] == b
 }
 
-// Returns whether the first record in a batch is past the limit.
+// Returns whether the batch was buffered longer ago than the limit.
 func (b *recBatch) isTimedOut(limit time.Duration) bool {
 	if limit == 0 {
 		return false
 	}
-	return time.Since(b.records[0].Timestamp) > limit
+	return time.Since(b.bufferedAt) > limit
 }
 
 // Decrements the inflight count for this batch.
@@ -2198,6 +2274,7 @@ func (b *recBatch) decInflight() {
 		return
 	}
 	recBuf.inflightOnSink = nil
+	recBuf.inflightOnBroker = nil
 	recBuf.maybeTriggerDrain()
 }
 
@@ -2233,12 +2310,21 @@ type produceRequest struct {
 
 	compressor Compressor
 
-	// wireLength is initially the size of sending a produce request,
-	// including the request header, with no topics. We start with the
-	// non-flexible size because it is strictly larger than flexible, but
-	// we use the proper flexible numbers when calculating.
+	// wireLength is our count of the request's bytes: initially the
+	// request header and the request with no topics, and then what
+	// tryAddBatch counts for each batch.
 	wireLength      int32
 	wireLengthLimit int32
+
+	// When we compress, appendReq reserves the request with no topics
+	// plus the larger of these two counts, because nothing more is known
+	// before the batches compress. mergedLength is the count of the
+	// batches whose records are already compressed, which AppendTo
+	// appends as they are. maxBatchLength is the largest count of any
+	// other batch, which AppendTo appends uncompressed and then
+	// compresses in place.
+	mergedLength   int32
+	maxBatchLength int32
 }
 
 type produceMetrics map[string]map[int32]ProduceBatchMetrics
@@ -2269,37 +2355,52 @@ func (p produceMetrics) hook(cfg *cfg, br *broker) {
 
 func (p *produceRequest) idempotent() bool { return p.producerID >= 0 }
 
+// Returns the most bytes that a produce version from 3 through 13 writes
+// for a topic, its partitions aside.
+func produceTopicLength(topic string) int32 {
+	return max(
+		2+int32(len(topic))+4, // int16 length, topic, int32 partitions array length; v9 through v12 write two uvarints and tags, which are no larger
+		16+1+1,                // v13: topic ID, uvarint partitions array length, tags
+	)
+}
+
+// The most bytes that a produce version writes for a partition, on top of
+// its batch's wire length.
+const producePartitionOverhead = 4 + // int32 partition
+	1 + // a flexible version's uvarint batch length can be 5 bytes, and the wire length counts an int32
+	1 // tags
+
 func (p *produceRequest) tryAddBatch(produceVersion int32, recBuf *recBuf, batch *recBatch) bool {
-	batchWireLength, flexible, topicIDs := batch.wireLengthForProduceVersion(produceVersion)
-	batchWireLength += 4 // int32 partition prefix
-
-	if flexible {
-		batchWireLength++ // the partition's empty tagged field section
+	// produceVersion is the version of the sink's first response, and we
+	// can write this request at another version: a request for a
+	// transaction, or with a topic that has no ID, is capped lower, and
+	// the broker's versions can change. We count the batch, its
+	// partition, and its topic at the largest size that any version from
+	// 3 through 13 writes them at, so that the request we write is never
+	// larger than what we count. If the sink's version is below 3 or
+	// unknown, the batch can also be written as a message set, and we
+	// count the larger of the two.
+	batchWireLength := batch.wireLength
+	if produceVersion < 3 {
+		batchWireLength = batch.wireLengthForProduceVersion(produceVersion)
 	}
+	batchWireLength += producePartitionOverhead
 	if partitions, exists := p.batches.bs[recBuf.topic]; !exists {
-		if topicIDs {
-			batchWireLength += 16 + 1 + 1 // topic ID size, compact array len for 1 item, topic tagged fields (if we are using topic IDs, we are definitely flexible)
-		} else {
-			lt := int32(len(recBuf.topic))
-			if flexible {
-				batchWireLength += uvarlen(len(recBuf.topic)) + lt + 1 + 1 // compact string len, topic, compact array len for 1 item, topic tagged fields
-			} else {
-				batchWireLength += 2 + lt + 4 // string len, topic, partition array len
-			}
-		}
-	} else if flexible {
-		// If the topic exists and we are flexible, adding this
-		// partition may increase the length of our size prefix.
-		lastPartitionsLen := uvarlen(len(partitions))
-		newPartitionsLen := uvarlen(len(partitions) + 1)
-		batchWireLength += (newPartitionsLen - lastPartitionsLen)
+		batchWireLength += produceTopicLength(recBuf.topic)
+	} else {
+		// A flexible version writes the partitions array length as a
+		// uvarint, which can grow with this partition.
+		batchWireLength += uvarlen(len(partitions)+1) - uvarlen(len(partitions))
 	}
-	// If we are flexible but do not know it yet, adding partitions may
-	// increase our length prefix. Since we are pessimistically assuming
-	// non-flexible, we have 200mil partitions to add before we have to
-	// worry about hitting 5 bytes vs. the non-flexible 4. We do not worry.
 
-	if p.wireLength+batchWireLength > p.wireLengthLimit {
+	// A request takes its first batch whatever the batch's size. A batch
+	// that fits no empty request never will, and drain would loop on a
+	// skipped batch with no wait. A batch can be that large after its
+	// partition moves to a sink that sizes the batch in another form: a
+	// batch is built to fit a request only in the form its first sink
+	// writes. If the request we write is over the limit, appendReq
+	// refuses the request, and handleReqClientErr fails the records.
+	if len(p.batches.bs) > 0 && int64(p.wireLength)+int64(batchWireLength) > int64(p.wireLengthLimit) {
 		return false
 	}
 
@@ -2335,6 +2436,11 @@ func (p *produceRequest) tryAddBatch(produceVersion int32, recBuf *recBuf, batch
 
 	batch.frozen = true
 	p.wireLength += batchWireLength
+	if batch.stream != nil {
+		p.mergedLength += batchWireLength
+	} else {
+		p.maxBatchLength = max(p.maxBatchLength, batchWireLength)
+	}
 	p.batches.addBatch(
 		recBuf.topic,
 		recBuf.topicID,
@@ -2429,25 +2535,21 @@ func (bs recBatches) eachOwnerLocked(fn func(*recBatch)) {
 // COUNTING // - this section is all about counting how bytes lay out on the wire
 //////////////
 
-// Returns the non-flexible base produce request length (the request header and
-// the request itself with no topics).
-//
-// See the large comment on maxRecordBatchBytesForTopic for why we always use
-// non-flexible (in short: it is strictly larger).
+// Returns the base produce request length (the request header and the
+// request itself with no topics), with each field at its largest size in any
+// produce version.
 func (cl *Client) baseProduceRequestLength() int32 {
 	const messageRequestOverhead int32 = 4 + // int32 length prefix
 		2 + // int16 key
 		2 + // int16 version
 		4 + // int32 correlation ID
-		2 // int16 client ID len (always non flexible)
-		// The flexible header's empty tag section is not counted: the
-		// topics array length below is counted at its 4 byte non-flexible
-		// size and flexible writes 1, which covers it.
+		2 + // int16 client ID len (always non flexible)
+		1 // the flexible header's tagged fields
 
 	const produceRequestBaseOverhead int32 = 2 + // int16 transactional ID len (flexible or not, since we cap at 16382)
 		2 + // int16 acks
 		4 + // int32 timeout
-		4 + // int32 topics non-flexible array length
+		5 + // topics array length: an int32, or a flexible uvarint of up to 5 bytes
 		1 // request tagged fields, counted whether or not we end up flexible
 
 	baseLength := messageRequestOverhead + produceRequestBaseOverhead
@@ -2524,7 +2626,7 @@ func (b *recBatch) calculateRecordNumbers(r *Record) recordNumbers {
 // recordNumbersAt calculates the numbers for r at position offsetDelta in
 // the batch.
 func (b *recBatch) recordNumbersAt(r *Record, offsetDelta int32) recordNumbers {
-	tsMillis := r.Timestamp.UnixNano() / 1e6
+	tsMillis := r.Timestamp.UnixMilli()
 	tsDelta := tsMillis - b.firstTimestamp
 
 	// If this is to be the first record in the batch, then our timestamp
@@ -2549,8 +2651,12 @@ func (b *recBatch) recordNumbersAt(r *Record, offsetDelta int32) recordNumbers {
 			len(h.Value)
 	}
 
+	// produce bounds the bytes of a record's key, value, and headers, but
+	// not the length bytes of each header. Past 1GiB, the largest request
+	// we can write, we stop at 1GiB rather than wrap the int32, and
+	// tryBuffer refuses the record for its size.
 	return recordNumbers{
-		lengthField: int32(l),
+		lengthField: int32(min(l, 1<<30)),
 		tsDelta:     tsDelta,
 	}
 }
@@ -2569,11 +2675,15 @@ func (n recordNumbers) wireLength() int32 {
 	return int32(kbin.VarintLen(n.lengthField)) + n.lengthField
 }
 
-func (b *recBatch) wireLengthForProduceVersion(v int32) (batchWireLength int32, flexible, topicIDs bool) {
-	batchWireLength = b.wireLength
+func (b *recBatch) wireLengthForProduceVersion(v int32) int32 {
+	batchWireLength := b.wireLength
 
 	// If we do not yet know the produce version, we default to the largest
 	// size. Our request building sizes will always be an overestimate.
+	//
+	// Below v3 we use the largest size as well. The batch is written as a
+	// message set, which has no headers, and the batch's partition can
+	// move to a broker that takes record batches, so we bound both forms.
 	//
 	// A merged batch is sized by its sealed blob. Its message set size is
 	// the uncompressed records, which can be far past the request limit,
@@ -2582,7 +2692,7 @@ func (b *recBatch) wireLengthForProduceVersion(v int32) (batchWireLength int32, 
 	// turns out to speak message sets, Kafka below 0.11, then writes the
 	// records uncompressed against this size; createReq fails the batch
 	// once the version is known.)
-	if v < 0 {
+	if v < 3 {
 		v1BatchWireLength := b.v1wireLength
 		if b.stream == nil && v1BatchWireLength > batchWireLength {
 			batchWireLength = v1BatchWireLength
@@ -2593,29 +2703,39 @@ func (b *recBatch) wireLengthForProduceVersion(v int32) (batchWireLength int32, 
 		}
 	} else {
 		switch v {
-		case 0, 1:
-			batchWireLength = b.v0wireLength()
-		case 2:
-			batchWireLength = b.v1wireLength
 		case 3, 4, 5, 6, 7, 8:
 			batchWireLength = b.wireLength
 		default:
 			batchWireLength = b.flexibleWireLength()
-			flexible = true
-			topicIDs = v >= 13
 		}
 	}
 
-	return batchWireLength, flexible, topicIDs
+	return batchWireLength
 }
 
 func (b *recBatch) tryBuffer(pr promisedRec, produceVersion, maxBatchBytes int32, abortOnNewBatch bool) (appended, aborted bool) {
 	nums := b.calculateRecordNumbers(pr.Record)
 
-	batchWireLength, _, _ := b.wireLengthForProduceVersion(produceVersion)
-	newBatchLength := batchWireLength + nums.wireLength()
+	batchWireLength := b.wireLengthForProduceVersion(produceVersion)
+	newBatchLength := int64(batchWireLength) + int64(nums.wireLength())
 
-	if b.frozen || newBatchLength > maxBatchBytes {
+	// The message set form of a batch can be larger than the record batch
+	// form, and its size is an int32 as well, so a batch with records
+	// takes no more once that size would pass 1GiB, the largest request
+	// we can write.
+	//
+	// Below produce v3, and before we know the version, the batch can be
+	// written as a message set, so the limit is the batch limit. The
+	// length above adds the record in its record batch form, which is
+	// smaller: without this limit, the message set size could pass the
+	// batch limit, and the batch could fit no request.
+	v1Length := int64(b.v1wireLength) + int64(messageSet1Length(pr.Record))
+	v1Limit := int64(1 << 30)
+	if produceVersion < 3 {
+		v1Limit = int64(maxBatchBytes)
+	}
+
+	if b.frozen || newBatchLength > int64(maxBatchBytes) || len(b.records) > 0 && v1Length > v1Limit {
 		return false, false
 	}
 	if abortOnNewBatch {
@@ -2691,11 +2811,12 @@ func (recBuf *recBuf) mergeBacklog(cc *compressor, codec CompressionCodecType) {
 		recBuf.mu.Unlock()
 		return
 	}
-	var total, size int
+	var total int
+	var size int64 // a backlog can pass 2 GiB
 	for _, b := range span {
 		b.frozen = true
 		total += len(b.records)
-		size += int(b.wireLength)
+		size += int64(b.wireLength)
 	}
 	recBuf.merging = true
 	recBuf.mu.Unlock()
@@ -2733,9 +2854,12 @@ func (recBuf *recBuf) mergeBacklog(cc *compressor, codec CompressionCodecType) {
 	}
 	// Load errors counted against the head keep counting. They bump tries
 	// under recBuf.mu, so the copies are made here rather than in mergeSpan.
+	// The timeout keeps counting from when the source batch was buffered.
 	m.tries.Store(span[0].tries.Load())
+	m.bufferedAt = span[0].bufferedAt
 	if tail != nil {
 		tail.tries.Store(span[consumed-1].tries.Load())
+		tail.bufferedAt = span[consumed-1].bufferedAt
 	}
 	for _, b := range span[:consumed] {
 		b.recycle()
@@ -2764,10 +2888,10 @@ func (recBuf *recBuf) mergeBacklog(cc *compressor, codec CompressionCodecType) {
 // on the next drain. Returns how many sources were consumed, the cut one
 // included, and false if the merge must be discarded, in which case the
 // caller recycles m and the tail.
-func (recBuf *recBuf) mergeSpan(span []*recBatch, total, size int, cc *compressor, codec CompressionCodecType) (m, tail *recBatch, consumed int, ok bool) {
+func (recBuf *recBuf) mergeSpan(span []*recBatch, total int, size int64, cc *compressor, codec CompressionCodecType) (m, tail *recBatch, consumed int, ok bool) {
 	buf := byteBuffers.Get().(*bytes.Buffer)
 	buf.Reset()
-	buf.Grow(min(size, int(recBuf.maxRecordBatchBytes))) // the blob's ceiling; one allocation for a fresh buffer rather than doubling up to it
+	buf.Grow(int(min(size, int64(recBuf.maxRecordBatchBytes)))) // the blob's ceiling; one allocation for a fresh buffer rather than doubling up to it
 	sc := cc.newStream(codec, buf)
 	m = recBuf.newRecordBatchN(total)
 	m.frozen = true
@@ -2781,7 +2905,7 @@ func (recBuf *recBuf) mergeSpan(span []*recBatch, total, size int, cc *compresso
 		swept        bool
 		err          error
 	)
-	// A consumer decompresses a batch into one allocation, so the
+	// A consumer decompresses a whole batch into memory, so the
 	// uncompressed size is bounded as well.
 	maxUncompressed := recBuf.cl.cfg.maxDecompressBatchBytes
 	fits := func(n int) bool {
@@ -2877,7 +3001,7 @@ func (recBuf *recBuf) mergeSpan(span []*recBatch, total, size int, cc *compresso
 // own stamps back.
 func (b *recBatch) renumber(pr promisedRec, oldOff int32) recordNumbers {
 	length, oldTs := pr.lengthAndTimestampDelta()
-	nums := recordNumbers{tsDelta: pr.Timestamp.UnixNano()/1e6 - b.firstTimestamp}
+	nums := recordNumbers{tsDelta: pr.Timestamp.UnixMilli() - b.firstTimestamp}
 	if len(b.records) == 0 {
 		nums.tsDelta = 0
 	}
@@ -2907,6 +3031,10 @@ func (p *produceRequest) MaxVersion() int16  { return p.produceMax }
 func (p *produceRequest) SetVersion(v int16) { p.version = v }
 func (p *produceRequest) GetVersion() int16  { return p.version }
 func (p *produceRequest) IsFlexible() bool   { return p.version >= 9 }
+
+// We call kbin directly, and kbin appends nothing for a field that is too
+// long. No field here can be: config bounds the transactional ID, and produce
+// bounds a record's topic and bytes.
 func (p *produceRequest) AppendTo(dst []byte) []byte {
 	flexible := p.IsFlexible()
 
@@ -2925,48 +3053,65 @@ func (p *produceRequest) AppendTo(dst []byte) []byte {
 
 	dst = kbin.AppendInt16(dst, p.acks)
 	dst = kbin.AppendInt32(dst, p.timeout)
+
+	// A batch can fail after we built this request, and Kafka 3.8+ does
+	// not respond to null records. We leave a failed batch out, leave out
+	// a topic with no batch left, and correct each count we wrote.
+	// A shorter compact count can take fewer bytes, in which case we
+	// shift everything after it.
+	fixLen := func(dst []byte, at, n, m int) []byte {
+		if m == n {
+			return dst
+		}
+		if !flexible {
+			binary.BigEndian.PutUint32(dst[at:], uint32(m))
+			return dst
+		}
+		was := int(uvarlen(n))
+		now := binary.PutUvarint(dst[at:], uint64(m+1))
+		return append(dst[:at+now], dst[at+was:]...)
+	}
+
+	topicsAt := len(dst)
 	if flexible {
 		dst = kbin.AppendCompactArrayLen(dst, len(p.batches.bs))
 	} else {
 		dst = kbin.AppendArrayLen(dst, len(p.batches.bs))
 	}
+	ntopics := len(p.batches.bs)
 
 	for topic, partitions := range p.batches.bs {
+		topicAt := len(dst)
 		if p.version >= 13 {
 			id := p.batches.t2id[topic]
 			dst = append(dst, id[:]...)
-			dst = kbin.AppendCompactArrayLen(dst, len(partitions))
 		} else if flexible {
 			dst = kbin.AppendCompactString(dst, topic)
-			dst = kbin.AppendCompactArrayLen(dst, len(partitions))
 		} else {
 			dst = kbin.AppendString(dst, topic)
+		}
+		partitionsAt := len(dst)
+		if flexible {
+			dst = kbin.AppendCompactArrayLen(dst, len(partitions))
+		} else {
 			dst = kbin.AppendArrayLen(dst, len(partitions))
 		}
+		npartitions := len(partitions)
 
 		tmetrics := make(map[int32]ProduceBatchMetrics, len(partitions))
 		p.metrics[topic] = tmetrics
 
 		for partition, batch := range partitions {
-			dst = kbin.AppendInt32(dst, partition)
 			batch.mu.Lock()
 			if batch.records == nil || batch.isFailingFromLoadErr { // concurrent failAllRecords OR concurrent bumpRepeatedLoadErr
-				if flexible {
-					dst = kbin.AppendCompactNullableBytes(dst, nil)
-					// Flexible versions terminate every partition
-					// element with a tagged-field count; the healthy
-					// arm appends it after the batch bytes below.
-					// Skipping it here left the request one byte
-					// short per failed batch, desyncing the broker's
-					// parse of every following partition and killing
-					// the connection.
-					dst = append(dst, 0)
-				} else {
-					dst = kbin.AppendNullableBytes(dst, nil)
-				}
 				batch.mu.Unlock()
+				// Deleting the batch keeps handleReqResp from
+				// retrying it as unanswered. A failed batch stays
+				// failed, so a retried AppendTo leaves it out too.
+				delete(partitions, partition)
 				continue
 			}
+			dst = kbin.AppendInt32(dst, partition)
 			// canFailFromLoadErrs is a monotonic one-way mutation
 			// (true -> false, never the other way). It is safe inside
 			// AppendTo even under the broker-level zero-bytes-written
@@ -2998,10 +3143,18 @@ func (p *produceRequest) AppendTo(dst []byte) []byte {
 				dst = append(dst, 0)
 			}
 		}
+		if len(partitions) == 0 {
+			dst = dst[:topicAt]
+			delete(p.batches.bs, topic)
+			delete(p.metrics, topic)
+			continue
+		}
+		dst = fixLen(dst, partitionsAt, npartitions, len(partitions))
 		if flexible {
 			dst = append(dst, 0)
 		}
 	}
+	dst = fixLen(dst, topicsAt, ntopics, len(p.batches.bs))
 	if flexible {
 		dst = append(dst, 0)
 	}

@@ -33,6 +33,11 @@ func isRetryableBrokerErr(err error) bool {
 	if err == nil {
 		return false
 	}
+	// Before the os.SyscallError check below, which does not retry a
+	// failed dial that Authenticate's error can wrap.
+	if _, ok := errors.AsType[*errSASLAuthenticate](err); ok {
+		return true
+	}
 	// https://github.com/golang/go/issues/45729
 	//
 	// Temporary is relatively useless. We will still check for the
@@ -66,10 +71,11 @@ func isRetryableBrokerErr(err error) bool {
 		//   - cl.broker() unpinned admin: should rotate to a different
 		//     broker via shouldRetryNext, which calls cl.broker()'s
 		//     built-in rotation.
-		//   - Cached controller/coordinator: should clear the cache and
-		//     re-resolve, then retry (handled by failDial).
+		//   - Cached controller/coordinator/leader: should clear the
+		//     cache and re-resolve, then retry (handled by handleDialErr).
 		//   - Broker pinned by ID (Broker.RetriableRequest): should retry
-		//     the same broker bounded by retryTimeout (also failDial).
+		//     the same broker bounded by retryTimeout (also
+		//     handleDialErr).
 		//   - Sink (produce) and source (fetch): should refresh metadata
 		//     and remap to the new partition leader (handled at the
 		//     sink/source call sites).
@@ -92,9 +98,7 @@ func isRetryableBrokerErr(err error) bool {
 	// netErr=false, insta-failing buffered records on a transient
 	// network event.
 	if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		// If the FIRST read is EOF, that is usually not a good sign,
-		// often it's from bad SASL. We err on the side of pessimism
-		// and do not retry.
+		// If the FIRST read is EOF, that is often from bad TLS or SASL.
 		if ee, ok := errors.AsType[*ErrFirstReadEOF](err); ok && !ee.retry {
 			return false
 		}
@@ -139,9 +143,28 @@ func isDialNonTimeoutErr(err error) bool {
 	return ok && ne.Op == "dial" && !ne.Timeout()
 }
 
+func isNetworkErr(err error) bool {
+	return isRetryableBrokerErr(err) || isDialNonTimeoutErr(err)
+}
+
+func isRetryableMetadataErr(err error) bool {
+	return kerr.IsRetriable(err) || errors.Is(err, errMissingMetadataPartition)
+}
+
+func isFatalMetadataErr(err error) bool {
+	return err != nil && !isNetworkErr(err) && !isRetryableMetadataErr(err)
+}
+
 func isAnyDialErr(err error) bool {
 	ne, ok := errors.AsType[*net.OpError](err)
 	return ok && ne.Op == "dial"
+}
+
+// leaderUnreachable reports whether the last try of a request sharded by
+// leader could not reach a cached leader. A sharder reloads the leaders if
+// leaderUnreachable is true.
+func leaderUnreachable(lastErr error) bool {
+	return isAnyDialErr(lastErr) || errors.Is(lastErr, errUnknownBroker)
 }
 
 // isPermanentDialErr reports whether a dial error is a hard configuration
@@ -212,6 +235,12 @@ var (
 	// If this error happens, the client closes the broker connection.
 	errCorrelationIDMismatch = errors.New("correlation ID mismatch")
 
+	// Returned when a broker rejects our SASL mechanism and lists another
+	// mechanism we are configured with. The broker closes the connection
+	// after rejecting, so we dial again and handshake with the listed
+	// mechanism.
+	errSASLFallback = errors.New("broker rejected our SASL mechanism and listed another mechanism we are configured with")
+
 	// Returned when using a kmsg.Request with a key larger than kmsg.MaxKey.
 	errUnknownRequestKey = errors.New("request key is unknown")
 
@@ -223,6 +252,16 @@ var (
 	// a record batch too large for the client to ever read.
 	errResponseTooLarge = errors.New("response exceeds BrokerMaxReadBytes")
 
+	// A broker refuses a request larger than its socket.request.max.bytes,
+	// which BrokerMaxWriteBytes is set to match.
+	errRequestTooLarge = errors.New("request exceeds BrokerMaxWriteBytes")
+
+	// kmsg refuses to encode a string, bytes, array, or tagged field that
+	// is too long for its length prefix, and a request over math.MaxInt32
+	// bytes: the length would wrap, and the broker would read the excess
+	// as later fields or later requests.
+	errRequestFieldTooLong = errors.New("request has a field too long to encode")
+
 	// Returned when trying to call group functions when the client is not
 	// assigned a group.
 	errNotGroup = errors.New("invalid group function call when not assigned a group")
@@ -233,6 +272,14 @@ var (
 
 	// Returned when trying to produce a record outside of a transaction.
 	errNotInTransaction = errors.New("cannot produce record transactionally if not in a transaction")
+
+	// Stored as the producer ID's error when the producer ID must be
+	// reloaded before its next use.
+	errReloadProducerID = errors.New("producer id needs reloading")
+
+	// Returned when loading the producer ID while we do not know whether
+	// the last EndTxn happened: a reload could abort the transaction.
+	errEndTxnUnconfirmed = errors.New("the last EndTransaction did not learn whether its commit or abort happened; call EndTransaction again with the same TransactionEndTry, or close the client")
 
 	errNoTopic = errors.New("cannot produce record with no topic and no default topic")
 
@@ -269,6 +316,9 @@ var (
 	// cannot see stale assignment state and miss a revocation.
 	errReassigned848 = errors.New("848 reassignment detected")
 
+	// Aborts GroupTransactSession.End during a protocol downgrade.
+	errGroupProtocolDowngraded = errors.New("group protocol downgraded from cooperative to eager")
+
 	//////////////
 	// EXTERNAL //
 	//////////////
@@ -304,10 +354,12 @@ var (
 
 // ErrFirstReadEOF is returned for responses that immediately error with
 // io.EOF. This is the client's guess as to why a read from a broker is
-// failing with io.EOF. Two cases are currently handled,
+// failing with io.EOF. Three cases are currently handled,
 //
 //   - When the client is using TLS but brokers are not, brokers close
 //     connections immediately because the incoming request looks wrong.
+//   - When brokers require TLS but the client is not using it, brokers close
+//     connections immediately during api versions negotiation.
 //   - When SASL is required but missing, brokers close connections immediately.
 //
 // There may be other reasons that an immediate io.EOF is encountered (perhaps
@@ -332,6 +384,12 @@ func (e *errProducerIDLoadFail) Error() string {
 
 func (e *errProducerIDLoadFail) Unwrap() error { return e.err }
 
+// Marks an Authenticate error as retryable.
+type errSASLAuthenticate struct{ err error }
+
+func (e *errSASLAuthenticate) Error() string { return e.err.Error() }
+func (e *errSASLAuthenticate) Unwrap() error { return e.err }
+
 const (
 	firstReadDial uint8 = iota
 	firstReadTLS
@@ -339,6 +397,9 @@ const (
 )
 
 func (e *ErrFirstReadEOF) Error() string {
+	if e.retry {
+		return "broker closed a new connection immediately, which often happens while the broker is restarting"
+	}
 	switch e.kind {
 	case firstReadDial:
 		return "broker closed the connection immediately after a dial, which often happens if the client is using TLS when the broker is not expecting it: is TLS misconfigured on the client or the broker?"
@@ -500,6 +561,10 @@ type errApiVersionsReset struct {
 // situation is non-actionable -- the broker session is gone. Users
 // should treat this as fatal-for-this-record and not retry.
 var errShareConsumerLeft = errors.New("share consumer has left the group; ack will not be delivered")
+
+// The broker answered an ack with a retryable error until no retry could go
+// out before the acquisition lock deadline of the ack's records.
+var errShareAckDeadline = errors.New("unable to acknowledge before the record's acquisition lock deadline")
 
 // errBrokerOmittedAckPartition is reported via shareAckCallback when
 // the broker's ShareFetch or ShareAcknowledge response did not echo a

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -76,25 +77,16 @@ func (cl *Client) PartitionLeader(topic string, partition int32) (leader, leader
 		return -1, -1, errors.New("invalid negative partition")
 	}
 
-	var t *topicPartitions
-
-	m := cl.producer.topics.load()
-	if len(m) > 0 {
-		t = m[topic]
+	t := cl.producer.topics.load()[topic]
+	if t == nil || len(t.load().partitions) == 0 {
+		// Producing to a topic for the first time stores the topic
+		// before metadata loads it, and we may already consume it.
+		if consuming := cl.consumer.tps().load()[topic]; consuming != nil {
+			t = consuming
+		}
 	}
 	if t == nil {
-		if cl.consumer.g != nil {
-			if m = cl.consumer.g.tps.load(); len(m) > 0 {
-				t = m[topic]
-			}
-		} else if cl.consumer.d != nil {
-			if m = cl.consumer.d.tps.load(); len(m) > 0 {
-				t = m[topic]
-			}
-		}
-		if t == nil {
-			return -1, -1, nil
-		}
+		return -1, -1, nil
 	}
 
 	tv := t.load()
@@ -102,7 +94,7 @@ func (cl *Client) PartitionLeader(topic string, partition int32) (leader, leader
 		return -1, -1, tv.loadErr
 	}
 	p := tv.partitions[partition]
-	return p.leader, p.leaderEpoch, p.loadErr
+	return max(p.leader, -1), p.leaderEpoch, p.loadErr // a leaderless partition uses a negative seed ID
 }
 
 var noid2t = make(map[[16]byte]string)
@@ -200,6 +192,42 @@ func (cl *Client) triggerUpdateMetadataNow(why string) {
 	}
 }
 
+// Deletes the sink and source of every broker that is no longer in metadata
+// once nothing uses them, so that a cluster replacing brokers with new IDs
+// does not grow sinksAndSources for the life of the client. An entry that
+// still has partitions, cursors, or purged acks to send stays until a later
+// update finds the entry empty. We kill a source before we forget it: a
+// share source's fetch loop can still be running, and the source must not
+// write to a broker that returns under the same ID.
+//
+// Only the metadata goroutine moves partitions onto an entry, and we run on
+// it, so nothing is added to an entry between our check and our delete. The
+// exception is a preferred replica move, which can also recreate its
+// leader's entry, and which keeps sinksAndSourcesMu locked from its lookup
+// through adding its cursor.
+func (cl *Client) pruneSinksAndSources() {
+	known := make(map[int32]struct{})
+	cl.brokersMu.RLock()
+	for _, bs := range [][]*broker{cl.brokers, cl.loadSeeds()} {
+		for _, b := range bs {
+			known[b.meta.NodeID] = struct{}{}
+		}
+	}
+	cl.brokersMu.RUnlock()
+
+	cl.sinksAndSourcesMu.Lock()
+	defer cl.sinksAndSourcesMu.Unlock()
+	for id, sns := range cl.sinksAndSources {
+		if _, ok := known[id]; ok {
+			continue
+		}
+		if sns.sink.empty() && sns.source.empty() {
+			sns.source.kill()
+			delete(cl.sinksAndSources, id)
+		}
+	}
+}
+
 func (cl *Client) blockingMetadataFn(fn func()) {
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -220,6 +248,7 @@ func (cl *Client) updateMetadataLoop() {
 	defer close(cl.metadone)
 	var consecutiveErrors int
 	var lastAt time.Time
+	var fatalSince time.Time
 
 	ticker := time.NewTicker(cl.cfg.metadataMaxAge)
 	defer ticker.Stop()
@@ -255,6 +284,7 @@ loop:
 				case why := <-cl.updateMetadataNowCh:
 					timer.Stop()
 					cl.cfg.logger.Log(LogLevelInfo, "immediate metadata update triggered, bypassing normal wait", "why", why)
+					now = true
 				case <-timer.C:
 				case fn := <-cl.blockingMetadataFnCh:
 					fn()
@@ -282,17 +312,26 @@ loop:
 
 		retryWhy, err := cl.updateMetadata()
 		lastAt = time.Now()
+		if !isFatalMetadataErr(err) {
+			fatalSince = time.Time{}
+		} else if fatalSince.IsZero() {
+			fatalSince = lastAt
+		}
+		if err == nil {
+			cl.pruneSinksAndSources()
+		}
 		if retryWhy != nil || err != nil {
 			// If err is non-nil, the metadata request failed
 			// itself and already retried 3x; we do not loop more.
 			//
-			// If err is nil, the a topic or partition had a load
+			// If err is nil, a topic or partition had a load
 			// error and is perhaps still being created. We retry a
 			// few more times to give Kafka a chance to figure
-			// things out. By default this will put us at 2s of
-			// looping+waiting (250ms per wait, 8x), and if things
-			// still fail we will fall into the slower update below
-			// which waits (default) 5s between tries.
+			// things out, waiting the retry backoff between tries,
+			// kept between 250ms and MetadataMinAge. If things still
+			// fail, we fall into the regular update below, which
+			// waits MetadataMinAge between tries. An immediate
+			// trigger during a wait waits for the next re-update.
 			if now && err == nil && nowTries < 8 {
 				// This round merged: the metadata we just fetched was
 				// applied. Signal it and run the consumer's update hook
@@ -301,7 +340,8 @@ loop:
 				// rounds even though each of them updated.
 				cl.metawait.signal()
 				cl.consumer.doOnMetadataUpdate()
-				wait := min(cl.cfg.metadataMinAge, 250*time.Millisecond)
+				consecutiveErrors = 0
+				wait := min(cl.cfg.metadataMinAge, max(250*time.Millisecond, cl.cfg.retryBackoff(nowTries)))
 				cl.cfg.logger.Log(LogLevelDebug, "immediate metadata update had inner errors, re-updating",
 					"errors", retryWhy.reason(""),
 					"update_after", wait,
@@ -333,6 +373,23 @@ loop:
 		}
 
 		consecutiveErrors++
+		// A broker can answer one request with a fatal error and the
+		// next without, such as an MSK broker limiting new connections,
+		// so records fail only once fatal errors last a MetadataMinAge.
+		// A first-read EOF is fatal only when shouldRetryImmediateEOF
+		// declined to retry it: on a new client, always; on a running
+		// client, once the broker's EOFs have lasted a minute. Until
+		// then, the EOF is a network error, so isFatalMetadataErr
+		// returns false and fatalSince stays zero.
+		if !fatalSince.IsZero() && lastAt.Sub(fatalSince) >= cl.cfg.metadataMinAge {
+			// The bump fails a loaded partition's records unless
+			// the producer is idempotent and the partition's first
+			// batch may have been sent. A new topic's records were
+			// never sent, so failUnknownTopics fails them all.
+			cl.bumpMetadataFailForTopics(cl.producer.topics.load(), err)
+			cl.failUnknownTopics(err)
+			cl.consumer.addMetadataErr(err)
+		}
 		// We sleep a bit in case the max metadata age is very small;
 		// typically this sleep is inconsequential.
 		after := time.NewTimer(cl.cfg.retryBackoff(consecutiveErrors))
@@ -366,14 +423,9 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 		reqTopics       []string
 	)
 	c := &cl.consumer
-	switch {
-	case c.g != nil:
-		tpsConsumer = c.g.tps
+	tpsConsumer = c.tps()
+	if c.g != nil {
 		groupExternal = c.g.loadExternal()
-	case c.s != nil:
-		tpsConsumer = c.s.tps
-	case c.d != nil:
-		tpsConsumer = c.d.tps
 	}
 
 	if !all {
@@ -395,50 +447,48 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 		}
 	}
 
-	// If the user has auto topic creation while producing AND is consuming
-	// via regex, we need to send a separate metadata request with unknown
-	// produce topics before our standard metadata request. The standard
-	// metadata request is send with a nil Topics field (requesting all),
-	// which prevents us from ever creating the topics.
-	var unknownCreateResp map[string]*metadataTopic
-	if all && cl.cfg.allowAutoTopicCreation {
+	// If the user is consuming via regex, we need to send a separate
+	// metadata request with unknown produce topics before our standard
+	// metadata request. The standard metadata request is sent with a nil
+	// Topics field (requesting all), which prevents us from ever creating
+	// the topics, and its response does not include a topic that does not
+	// exist, so we would never see the error to fail the topic's records.
+	var unknownResp map[string]*metadataTopic
+	if all {
+		// We must not issue the request with unknownTopicsMu locked:
+		// on failure, bumpMetadataFailForTopics locks it.
 		cl.producer.unknownTopicsMu.Lock()
-		if len(cl.producer.unknownTopics) > 0 {
-			unknownTopics := make([]string, 0, len(cl.producer.unknownTopics))
-			for unknown := range cl.producer.unknownTopics {
-				unknownTopics = append(unknownTopics, unknown)
-			}
-			var err error
-			unknownCreateResp, err = cl.fetchTopicMetadata(false, unknownTopics, false) // prune: no; unknown produce topics only, the fetch below covers the rest
-			if err != nil {
-				// We bump all produce topics even though we
-				// only explicitly requested unknown ones; this
-				// is a general request failure and we want to
-				// note it (also this is simpler...).
-				cl.bumpMetadataFailForTopics(
-					tpsProducerLoad,
-					err,
-				)
-			}
-		}
+		unknownTopics := slices.Collect(maps.Keys(cl.producer.unknownTopics))
 		cl.producer.unknownTopicsMu.Unlock()
+
+		if len(unknownTopics) > 0 {
+			// We do not bump on a failure here: the standard request
+			// below bumps if it fails too, and one failed update
+			// counts as one try.
+			unknownResp, _ = cl.fetchTopicMetadata(false, unknownTopics, false) // prune: no; unknown produce topics only, the fetch below covers the rest
+		}
 	}
 
 	latest, err := cl.fetchTopicMetadata(all, reqTopics, true) // prune: yes; everything we track, so anything else is unwanted
 	if err != nil {
-		cl.bumpMetadataFailForTopics( // bump load failures for all topics
-			tpsProducerLoad,
-			err,
-		)
+		// We do not bump a loaded topic's partitions on a fatal error,
+		// because the bump would fail their records immediately.
+		// updateMetadataLoop fails them once fatal errors have lasted a
+		// MetadataMinAge.
+		if isFatalMetadataErr(err) {
+			cl.bumpUnknownTopics(err)
+		} else {
+			cl.bumpMetadataFailForTopics(tpsProducerLoad, err)
+		}
 		return nil, err
 	}
 	groupExternal.updateLatest(latest)
 
-	// If regex consuming AND we issued a metadata request to forcefully
-	// create topics, we merge any topics missing into the all-request from
-	// the create-request. It is possible we want to keep failed creation
-	// errors.
-	for t, mt := range unknownCreateResp {
+	// If regex consuming AND we issued a metadata request for unknown
+	// produce topics, we merge any topics missing into the all-request from
+	// that request. This keeps their load errors, such as a failed creation
+	// or UNKNOWN_TOPIC_OR_PARTITION, for the records waiting on the topics.
+	for t, mt := range unknownResp {
 		if _, ok := latest[t]; !ok {
 			latest[t] = mt
 		}
@@ -471,8 +521,8 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 	}
 
 	// If we are consuming with regex and fetched all topics, the metadata
-	// may have returned topics the consumer is not yet tracking. We ensure
-	// that we will store the topics at the end of our metadata update.
+	// may have returned topics the consumer is not yet tracking. We add
+	// those topics to tps below.
 	tpsConsumerLoad := tpsConsumer.load()
 	if all {
 		// We filter out topics will not match any of our regex's.
@@ -482,8 +532,14 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 		// `tps` in GetConsumeTopics).
 		allTopics := c.filterMetadataAllTopics(latest)
 
+		// adoptAssignedTopic adds to tps on the 848 heartbeat
+		// goroutine under c.mu. Storing outside c.mu, either store
+		// could fall between the other's load and store and drop the
+		// other's topics.
+		c.mu.Lock()
 		tpsConsumerLoad = tpsConsumer.ensureTopics(allTopics)
-		defer tpsConsumer.storeData(tpsConsumerLoad)
+		tpsConsumer.storeData(tpsConsumerLoad)
+		c.mu.Unlock()
 
 		// For regex consuming, if a topic is not returned in the
 		// response and for at least missingTopicDelete from when we
@@ -518,7 +574,7 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 	if cl.consumer.s != nil {
 		consumerKind = partitionKindShare
 	}
-	var missingProduceTopics []*topicPartitions
+	var missingProduceTopics []string
 	for _, m := range []struct {
 		priors map[string]*topicPartitions
 		kind   partitionKind
@@ -530,7 +586,7 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 			newParts, exists := latest[topic]
 			if !exists {
 				if m.kind == partitionKindProduce {
-					missingProduceTopics = append(missingProduceTopics, priorParts)
+					missingProduceTopics = append(missingProduceTopics, topic)
 				}
 				continue
 			}
@@ -550,18 +606,19 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 	// then it is possible in a rare scenario for the broker to not return
 	// a topic that actually does exist and that we previously received a
 	// metadata response for. This is handled above for consuming, we now
-	// handle it the same way for consuming.
+	// handle it the same way for producing. A topic we have never loaded
+	// has no name in its data, so we use the map key.
 	if len(missingProduceTopics) > 0 {
 		var bumpFail []string
-		for _, tps := range missingProduceTopics {
+		for _, topic := range missingProduceTopics {
 			if all {
-				if td := tps.load(); td.when != 0 && time.Since(time.Unix(td.when, 0)) > cl.cfg.missingTopicDelete {
-					bumpFail = append(bumpFail, td.topic)
+				if td := tpsProducerLoad[topic].load(); td.when != 0 && time.Since(time.Unix(td.when, 0)) > cl.cfg.missingTopicDelete {
+					bumpFail = append(bumpFail, topic)
 				} else {
-					retryWhy.add(td.topic, -1, errMissingTopic)
+					retryWhy.add(topic, -1, errMissingTopic)
 				}
 			} else {
-				bumpFail = append(bumpFail, tps.load().topic)
+				bumpFail = append(bumpFail, topic)
 			}
 		}
 		if len(bumpFail) > 0 {
@@ -717,8 +774,8 @@ func (cl *Client) fetchTopicMetadata(all bool, reqTopics []string, prune bool) (
 		}
 
 		// This 249 limit is in Kafka itself, we copy it here to rely on it while producing.
-		if len(topic) > 249 {
-			mt.loadErr = fmt.Errorf("invalid long topic name of (len %d) greater than max allowed 249", len(topic))
+		if len(topic) > maxTopicLen {
+			mt.loadErr = fmt.Errorf("invalid long topic name of (len %d) greater than max allowed %d", len(topic), maxTopicLen)
 			continue
 		}
 
@@ -741,8 +798,13 @@ func (cl *Client) fetchTopicMetadata(all bool, reqTopics []string, prune bool) (
 
 		for i := range topicMeta.Partitions {
 			partMeta := &topicMeta.Partitions[i]
+			// Before Kafka 2.4 (Metadata v9), a reassignment can leave
+			// Metadata answering a stale leader epoch (KAFKA-9212). The
+			// leader answers FENCED_LEADER_EPOCH to any request that
+			// sends the stale epoch, so, as Kafka's client does, we do
+			// not use the epoch below v9.
 			leaderEpoch := partMeta.LeaderEpoch
-			if meta.Version < 7 || !useLeaderEpoch {
+			if meta.Version < 9 || !useLeaderEpoch {
 				leaderEpoch = -1
 			}
 			mp := metadataPartition{
@@ -778,7 +840,9 @@ func (cl *Client) fetchTopicMetadata(all bool, reqTopics []string, prune bool) (
 				cl.sinksAndSources[mp.leader] = sns
 			}
 			for _, replica := range partMeta.Replicas {
-				if replica < 0 {
+				// A replica missing from Brokers has no address, and
+				// skipping it keeps made-up IDs out of the map.
+				if _, ok := brokers[replica]; !ok || replica < 0 {
 					continue
 				}
 				if _, exists = cl.sinksAndSources[replica]; !exists {
@@ -1006,6 +1070,10 @@ func (cl *Client) mergeTopicPartitions(
 			// epoch and signal a retry; once a real epoch (>= old)
 			// reappears, normal validation runs and detects any
 			// truncation.
+			//
+			// A response below Metadata v9 has epoch -1 as well.
+			// During a rolling upgrade across Kafka 2.4, we keep
+			// what an upgraded broker told us.
 			if newTP.leaderEpoch < 0 {
 				cl.cfg.logger.Log(LogLevelDebug, "metadata has a leader epoch of -1 (no leader); keeping our last known leader and epoch until a leader is elected",
 					"topic", topic,

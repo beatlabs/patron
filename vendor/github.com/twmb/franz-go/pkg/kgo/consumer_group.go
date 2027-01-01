@@ -55,6 +55,9 @@ type groupConsumer struct {
 	// assignment did not change by name. A regex topic that is purged
 	// and then rediscovered does this. The next session treats them as
 	// added; see diffAssigned. Guarded by mu.
+	// A session can assign the cursors before or after a topic is added
+	// here, so the next session adds only partitions whose cursor no
+	// session assigned.
 	reassign map[string]struct{}
 
 	// For EOS, before we commit, we force a heartbeat. If the client and
@@ -71,6 +74,11 @@ type groupConsumer struct {
 	// nowAssigned, we re-issue.
 	lastAssigned map[string][]int32
 	nowAssigned  amtps
+
+	// revokes counts each time we drop partitions we lost. An 848 commit
+	// that gets STALE_MEMBER_EPOCH retries under our new epoch only if
+	// this has not changed since the commit was built.
+	revokes atomic.Uint64
 
 	// Set when a join downgrades the group from cooperative to eager;
 	// the next session revokes everything before consuming.
@@ -233,7 +241,9 @@ func (cl *Client) LeaveGroup() {
 // context cancel error. If the context is nil, this immediately
 // triggers the leave and does not wait, returning nil. In either the
 // ctx-expired or nil-ctx cases, the shutdown work continues in the
-// background to keep client state consistent.
+// background to keep client state consistent. Only the first call starts
+// the leave, under its context; a later call waits for that leave or for
+// its own context.
 //
 // For classic consumer groups: if a rebalance is in progress, this
 // function waits for the in-flight join and sync to finish before the
@@ -264,6 +274,9 @@ func (cl *Client) LeaveGroup() {
 //
 // LeaveGroupContext is a no-op for direct (non-group) consumers.
 //
+// If you use a GroupTransactSession, a leave waits for a running End to
+// return, to help avoid duplicates.
+//
 // Leaving does not wake a concurrent PollFetches or PollRecords parked on
 // another goroutine: a parked poll returns only for buffered data, its own
 // context, or client close. To unblock a poll loop when leaving, cancel the
@@ -284,9 +297,12 @@ func (cl *Client) LeaveGroupContext(ctx context.Context) error {
 	if immediate {
 		ctx = cl.ctx
 	}
+	start := c.leaving.CompareAndSwap(false, true)
 
 	if c.s != nil {
-		go c.s.leave(ctx)
+		if start {
+			go c.s.leave(ctx)
+		}
 		if immediate {
 			return nil
 		}
@@ -298,14 +314,16 @@ func (cl *Client) LeaveGroupContext(ctx context.Context) error {
 		}
 	}
 
-	go func() {
-		c.waitAndAddRebalanceSilent()
-		c.mu.Lock() // lock for assign
-		c.assignPartitions(nil, assignInvalidateAll, nil, "invalidating all assignments in LeaveGroup")
-		c.g.leave(ctx)
-		c.mu.Unlock()
-		c.unaddRebalance()
-	}()
+	if start {
+		go func() {
+			c.waitAndAddRebalanceSilent()
+			c.mu.Lock() // lock for assign
+			c.assignPartitions(nil, assignInvalidateAll, nil, "invalidating all assignments in LeaveGroup")
+			c.g.leave(ctx)
+			c.mu.Unlock()
+			c.unaddRebalance()
+		}()
+	}
 
 	if immediate {
 		return nil
@@ -430,10 +448,30 @@ func (c *consumer) initGroup() {
 	}
 }
 
+// Answers forced heartbeats with err until stop, while no heartbeat loop runs
+// and we wait on AllowRebalance, which the user calls after End returns.
+func (g *groupConsumer) answerForcedHeartbeats(err error) (stop func()) {
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case force := <-g.heartbeatForceCh:
+				force(err)
+			case <-quit:
+				return
+			}
+		}
+	}()
+	return func() { close(quit); <-done }
+}
+
 func (g *groupConsumer) manageFailWait(consecutiveErrors int, err error) (ctxCanceled bool) {
-	// If the user has BlockPollOnRebalance enabled, we have to
+	// If the user has BlockRebalanceOnPoll enabled, we have to
 	// block around the onLost and assigning.
+	stop := g.answerForcedHeartbeats(err)
 	g.c.waitAndAddRebalance()
+	stop()
 
 	if errors.Is(err, context.Canceled) || g.cl.ctx.Err() != nil {
 		// The cooperative consumer does not revoke everything
@@ -479,6 +517,9 @@ func (g *groupConsumer) manageFailWait(consecutiveErrors int, err error) (ctxCan
 		// g.mu. We store nil before unlocking: a SetOffsets that ran
 		// between our unlock and a later store would add a partition we
 		// no longer own to the map we just cleared.
+		if len(g.nowAssigned.read()) > 0 {
+			g.revokes.Add(1)
+		}
 		g.nowAssigned.store(nil)
 		g.uncommitted = nil
 		g.fetching = nil
@@ -529,8 +570,11 @@ func (g *groupConsumer) manageFailWait(consecutiveErrors int, err error) (ctxCan
 // backoff. Must be called with memberGen still holding the OLD member id
 // so onLost callbacks see the membership context that was active when the
 // loss occurred.
-func (g *groupConsumer) abandonAssignment(why string) {
+func (g *groupConsumer) abandonAssignment(err error) {
+	why := fmt.Sprintf("abandoning assignment after %v", err)
+	stop := g.answerForcedHeartbeats(err)
 	g.c.waitAndAddRebalance()
+	stop()
 
 	g.cfg.onLost(g.cl.ctx, g.cl, g.nowAssigned.read())
 
@@ -539,6 +583,9 @@ func (g *groupConsumer) abandonAssignment(why string) {
 	g.mu.Lock()     // before allowing poll to touch uncommitted, lock the group
 	g.c.mu.Unlock() // now part of poll can continue
 	// We store nil before unlocking, as in manageFailWait.
+	if len(g.nowAssigned.read()) > 0 {
+		g.revokes.Add(1)
+	}
 	g.nowAssigned.store(nil)
 	g.uncommitted = nil
 	g.fetching = nil
@@ -670,18 +717,38 @@ func (g *groupConsumer) leave(ctx context.Context) {
 	}()
 }
 
-// needsReassign returns whether the assignment names a topic in reassign,
-// whose cursors a new session must assign even though the assignment did
-// not change.
+// needsReassign returns whether the assignment names a topic in reassign with
+// a cursor that no session assigned: a new session must assign the cursor
+// even though the assignment did not change.
 func (g *groupConsumer) needsReassign(assigned map[string][]int32) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for topic := range g.reassign {
-		if _, ok := assigned[topic]; ok {
+		if partitions, ok := assigned[topic]; ok && g.hasUnassignedCursor(topic, partitions) {
 			return true
 		}
 	}
 	return false
+}
+
+// See reassign.
+func (g *groupConsumer) hasUnassignedCursor(topic string, partitions []int32) bool {
+	parts := g.tps.load().loadTopic(topic)
+	if parts == nil {
+		return false
+	}
+	for _, p := range partitions {
+		if unassignedCursor(parts, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// A partition that metadata has not loaded has no cursor yet, and counts as
+// unassigned.
+func unassignedCursor(parts *topicPartitionsData, p int32) bool {
+	return p >= int32(len(parts.partitions)) || p >= 0 && !parts.partitions[p].cursor.assigned.Load()
 }
 
 // returns the difference of g.nowAssigned and g.lastAssigned.
@@ -697,18 +764,12 @@ func (g *groupConsumer) diffAssigned() (added, lost map[string][]int32) {
 
 	added = make(map[string][]int32, len(nowAssigned))
 	lost = make(map[string][]int32, len(nowAssigned))
-	// A topic in both last and now whose cursors are nonetheless new is
-	// added in full; see reassign.
-	for topic := range reassign {
-		if partitions, ok := nowAssigned[topic]; ok {
-			added[topic] = partitions
-		}
-	}
 
 	// First, we diff lasts: any topic in last but not now is lost,
 	// otherwise, (1) new partitions are added, (2) common partitions are
 	// ignored, and (3) partitions no longer in now are lost.
 	lasts := make(map[int32]struct{}, 100)
+	tps := g.tps.load()
 	for topic, lastPartitions := range g.lastAssigned {
 		nowPartitions, exists := nowAssigned[topic]
 		if !exists {
@@ -721,12 +782,18 @@ func (g *groupConsumer) diffAssigned() (added, lost map[string][]int32) {
 		}
 
 		// Anything now that does not exist in last is new,
-		// otherwise it is in common and we ignore it.
+		// otherwise it is in common and we ignore it, unless
+		// reassign says to assign its cursor.
+		_, reassigning := reassign[topic]
+		parts := tps.loadTopic(topic)
 		for _, nowPartition := range nowPartitions {
 			if _, exists := lasts[nowPartition]; !exists {
 				added[topic] = append(added[topic], nowPartition)
 			} else {
 				delete(lasts, nowPartition)
+				if reassigning && parts != nil && unassignedCursor(parts, nowPartition) {
+					added[topic] = append(added[topic], nowPartition)
+				}
 			}
 		}
 
@@ -770,23 +837,15 @@ const (
 //
 // Lastly, for cooperative consumers, this must selectively delete what was
 // lost from the uncommitted map.
-func (g *groupConsumer) revoke(stage revokeStage, lost map[string][]int32, leaving bool) {
-	if !g.cooperative.Load() || leaving { // stage == revokeThisSession if not cooperative
+func (g *groupConsumer) revoke(stage revokeStage, lost map[string][]int32) {
+	if !g.cooperative.Load() { // stage == revokeThisSession if not cooperative
 		// If we are an eager consumer, we stop fetching all of our
 		// current partitions as we will be revoking them.
 		g.c.mu.Lock()
-		if leaving {
-			g.c.assignPartitions(nil, assignInvalidateAll, nil, "revoking all assignments because we are leaving the group")
-		} else {
-			g.c.assignPartitions(nil, assignInvalidateAll, nil, "revoking all assignments because we are not cooperative")
-		}
+		g.c.assignPartitions(nil, assignInvalidateAll, nil, "revoking all assignments because we are not cooperative")
 		g.c.mu.Unlock()
 
-		if !g.cooperative.Load() {
-			g.cfg.logger.Log(LogLevelInfo, "eager consumer revoking prior assigned partitions", "group", g.cfg.group, "revoking", mtps(g.nowAssigned.read()))
-		} else {
-			g.cfg.logger.Log(LogLevelInfo, "cooperative consumer revoking prior assigned partitions because leaving group", "group", g.cfg.group, "revoking", mtps(g.nowAssigned.read()))
-		}
+		g.cfg.logger.Log(LogLevelInfo, "eager consumer revoking prior assigned partitions", "group", g.cfg.group, "revoking", mtps(g.nowAssigned.read()))
 		g.cfg.onRevoked(g.cl.ctx, g.cl, g.nowAssigned.read())
 		g.nowAssigned.store(nil)
 		g.lastAssigned = nil
@@ -926,6 +985,7 @@ func (g *groupConsumer) revoke(stage revokeStage, lost map[string][]int32, leavi
 	// commit.
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.revokes.Add(1)
 	if g.uncommitted == nil {
 		return
 	}
@@ -981,7 +1041,7 @@ func (s *assignRevokeSession) prerevoke(g *groupConsumer, lost map[string][]int3
 		defer close(s.prerevokeDone)
 		if g.cooperative.Load() && len(lost) > 0 {
 			g.c.waitAndAddRebalance()
-			g.revoke(revokeLastSession, lost, false)
+			g.revoke(revokeLastSession, lost)
 			g.c.unaddRebalance()
 		}
 		// Now that prerevoke is complete, clear prerevoking so
@@ -1036,7 +1096,7 @@ func (s *assignRevokeSession) assign(g *groupConsumer, newAssigned map[string][]
 // onRevoked does not run while polled records are processed, then cancels
 // fetchOffsets and waits for it to return so it cannot assign partitions this
 // revoke takes away.
-func (s *assignRevokeSession) revoke(g *groupConsumer, leaving bool) <-chan struct{} {
+func (s *assignRevokeSession) revoke(g *groupConsumer) <-chan struct{} {
 	go func() {
 		defer close(s.revokeDone)
 		<-s.assignDone
@@ -1044,7 +1104,7 @@ func (s *assignRevokeSession) revoke(g *groupConsumer, leaving bool) <-chan stru
 		defer g.c.unaddRebalance()
 		s.cancelFetch()
 		<-s.fetchDone
-		g.revoke(revokeThisSession, nil, leaving)
+		g.revoke(revokeThisSession, nil)
 	}()
 	return s.revokeDone
 }
@@ -1071,7 +1131,11 @@ func (g *groupConsumer) setupAssignedAndHeartbeat(initialHb time.Duration, hbfn 
 		// before rejoining: stop fetching everything, let the user
 		// commit final work in onRevoked, and clear commit state
 		// before everything is re-fetched from committed offsets.
+		// End must abort: committing now could commit offsets for
+		// partitions the new assignment gives away.
+		stop := g.answerForcedHeartbeats(errGroupProtocolDowngraded)
 		g.c.waitAndAddRebalance()
+		stop()
 		prior := g.lastAssigned
 		g.c.mu.Lock()
 		g.c.assignPartitions(nil, assignInvalidateAll, nil, "revoking all assignments; group protocol downgraded from cooperative to eager")
@@ -1150,8 +1214,20 @@ func (g *groupConsumer) setupAssignedAndHeartbeat(initialHb time.Duration, hbfn 
 	// We especially need to wait here because heartbeating may not
 	// necessarily run onRevoke before returning (because of a fatal
 	// error).
+	//
+	// The prerevoke and the assign can wait on AllowRebalance. If the
+	// heartbeat loop quits with a fatal error meanwhile, End's forced
+	// heartbeat has no other reader, so we answer it until the assign
+	// finishes, then hand the error back to the rest of the loop.
 	s.assign(g, added)
-	<-s.assignDone
+	select {
+	case <-s.assignDone:
+	case done := <-hbErrCh:
+		stop := g.answerForcedHeartbeats(done.err)
+		<-s.assignDone
+		stop()
+		hbErrCh <- done
+	}
 
 	if len(fetch) > 0 {
 		go func() {
@@ -1228,8 +1304,6 @@ func (g *groupConsumer) heartbeat(initialHb time.Duration, fetchErrCh <-chan err
 	var rejoinWhy string
 	var lastErr error
 	var hbBrokerRetries int
-	heartbeatForceCh := g.heartbeatForceCh
-
 	ctxCh := g.ctx.Done()
 
 	for {
@@ -1245,7 +1319,7 @@ func (g *groupConsumer) heartbeat(initialHb time.Duration, fetchErrCh <-chan err
 			heartbeat = true
 		case <-timer.C:
 			heartbeat = true
-		case force = <-heartbeatForceCh:
+		case force = <-g.heartbeatForceCh:
 			heartbeat = true
 		case rejoinWhy = <-g.rejoinCh:
 			// If a metadata update changes our subscription,
@@ -1273,9 +1347,20 @@ func (g *groupConsumer) heartbeat(initialHb time.Duration, fetchErrCh <-chan err
 			reset, err = hbfn()
 			timer.Reset(reset)
 			g.cfg.logger.Log(LogLevelDebug, "heartbeat complete", "group", g.cfg.group, "err", err)
+			// On an 848 assignment change, we stop heartbeating so
+			// we cannot see stale state and miss a server-side
+			// revocation, and still run the revoke path below.
+			if errors.Is(err, errReassigned848) {
+				stopHeartbeating = true
+				err = kerr.RebalanceInProgress
+			}
 			if force != nil {
 				force(err)
 			}
+		} else if force != nil {
+			// Stopped for a reassignment: answer as a classic
+			// heartbeat does during a rebalance.
+			force(kerr.RebalanceInProgress)
 		}
 
 		// The first error either triggers a clean revoke or it returns
@@ -1340,17 +1425,6 @@ func (g *groupConsumer) heartbeat(initialHb time.Duration, fetchErrCh <-chan err
 			)
 		}
 
-		// When the 848 closure detects an assignment change, it
-		// returns errReassigned848. We suppress further heartbeats
-		// so we cannot see stale state and miss a server-side
-		// revocation, but we still run the revoke path below.
-		isReassign := errors.Is(err, errReassigned848)
-		if isReassign {
-			stopHeartbeating = true
-			heartbeatForceCh = nil
-			err = kerr.RebalanceInProgress
-		}
-
 		if lastErr == nil {
 			if is848 && errors.Is(err, kerr.RebalanceInProgress) {
 				g.cfg.logger.Log(LogLevelInfo, "heartbeat saw a change in group status; partitions were added or lost", "group", g.cfg.group)
@@ -1382,10 +1456,7 @@ func (g *groupConsumer) heartbeat(initialHb time.Duration, fetchErrCh <-chan err
 			// Now we call the user provided revoke callback, even
 			// if cooperative: if cooperative, this only revokes
 			// partitions we no longer want to consume.
-			//
-			// If the err is context.Canceled, the group is being
-			// left and we revoke everything.
-			revoked = s.revoke(g, errors.Is(err, context.Canceled))
+			revoked = s.revoke(g)
 			// The revoke cancels fetchOffsets; ignore the resulting
 			// context.Canceled, which manage would treat as leaving
 			// the group.
@@ -1591,7 +1662,22 @@ func (g *groupConsumer) handleJoinResp(resp *kmsg.JoinGroupResponse) (restart bo
 			g.memberGen.storeMember(resp.MemberID) // KIP-394
 			g.cfg.logger.Log(LogLevelInfo, "join returned MemberIDRequired, rejoining with response's MemberID", "group", g.cfg.group, "member_id", resp.MemberID)
 			return true, "", nil, nil
+		case kerr.RebalanceInProgress:
+			// Kafka converted the classic group to a consumer
+			// group while we waited.
+			g.cfg.logger.Log(LogLevelInfo, "join returned RebalanceInProgress, rejoining", "group", g.cfg.group)
+			return true, "", nil, nil
 		case kerr.UnknownMemberID:
+			// The group removed us. If we still own partitions
+			// (cooperative), another member may own them now, so we
+			// return the error and manageFailWait calls onLost and
+			// clears our uncommitted offsets. Restarting the join
+			// here would let a revoke, or a commit waiting for this
+			// join, commit our old offsets under our next member ID
+			// and rewind the new owner.
+			if len(g.nowAssigned.read()) > 0 {
+				return restart, protocol, plan, err
+			}
 			g.memberGen.storeMember("")
 			g.cfg.logger.Log(LogLevelInfo, "join returned UnknownMemberID, rejoining without a member id", "group", g.cfg.group)
 			return true, "", nil, nil
@@ -1974,7 +2060,6 @@ start:
 		reqg.MemberEpoch = gen
 	}
 	groupTopics := g.tps.load()
-	pinV9 := false
 	for topic, partitions := range added {
 		// Skip partitions we have already surfaced a non-retryable error
 		// for and dropped (injected, below). On the first pass injected is
@@ -1998,22 +2083,10 @@ start:
 		if td := groupTopics.loadTopic(topic); td != nil {
 			reqTopic.TopicID = td.id
 		}
-		if reqTopic.TopicID == noID {
-			pinV9 = true
-		}
 		reqTopic.Partitions = partitions
 		reqg.Topics = append(reqg.Topics, reqTopic)
 	}
 	req.Groups = append(req.Groups, reqg)
-
-	// OffsetFetch v10 switched Topic to TopicID. If we have no TopicID
-	// for some topic (e.g. broker caps Metadata below v10, like Azure
-	// Event Hubs), v10+ would put a zero TopicID on the wire. Pin to
-	// v9 so the broker continues to match by name. See #1312.
-	reqCtx := ctx
-	if pinV9 {
-		reqCtx = context.WithValue(ctx, ctxPinReq, &pinReq{pinMax: true, max: 9})
-	}
 
 	var resp *kmsg.OffsetFetchResponse
 	var err error
@@ -2023,7 +2096,7 @@ start:
 		"require_stable", req.RequireStable,
 		"num_topics", len(reqg.Topics),
 	)
-	resp, err = req.RequestWith(reqCtx, g.cl)
+	resp, err = req.RequestWith(ctx, g.cl)
 	if ctx.Err() != nil {
 		g.cfg.logger.Log(LogLevelInfo, "fetch offsets failed due to context cancelation", "group", g.cfg.group)
 		return ctx.Err()
@@ -2040,10 +2113,11 @@ start:
 	// heartbeat that assigned partitions and this OffsetFetch.
 	// Under rebalance churn STALE can fire several times in a row
 	// while the server is still advancing epochs; force a
-	// heartbeat and retry up to 10 times (each attempt pauses for
-	// the HB roundtrip, so this is paced, not a spin). Beyond 10,
+	// heartbeat and retry up to 10 times (each attempt waits for
+	// the HB roundtrip, so this does not spin loop). Beyond 10,
 	// surface the error so manage848 can reset the member and
-	// re-initialJoin rather than looping here forever.
+	// re-initialJoin rather than looping here forever. We return on
+	// REBALANCE_IN_PROGRESS: the session is ending.
 	if err = kerr.ErrorForCode(resp.ErrorCode); err != nil {
 		if errors.Is(err, kerr.StaleMemberEpoch) {
 			staleRetries++
@@ -2062,7 +2136,10 @@ start:
 				return ctx.Err()
 			}
 			select {
-			case <-done:
+			case hbErr := <-done:
+				if errors.Is(hbErr, kerr.RebalanceInProgress) {
+					return hbErr
+				}
 			case <-ctx.Done():
 				return ctx.Err()
 			}
@@ -2313,6 +2390,12 @@ start:
 		if err != nil {
 			return err
 		}
+		// We write set offsets into offsets below, and the function can
+		// return a map that the caller keeps.
+		offsets = maps.Clone(offsets)
+		for topic, partitions := range offsets {
+			offsets[topic] = maps.Clone(partitions)
+		}
 	}
 
 	// Lock for assign and then updating uncommitted.
@@ -2451,7 +2534,8 @@ func (g *groupConsumer) findNewAssignments() {
 	for topic, change := range toChange {
 		g.using[topic] += change.delta
 		// The broker still assigns a topic we start using anew: it was
-		// purged and came back, and only a new session assigns its
+		// purged and came back, or the broker assigned it before
+		// metadata loaded it, and only a new session assigns its
 		// cursors. See reassign.
 		if _, assigned := nowAssigned[topic]; change.isNew && assigned {
 			if g.reassign == nil {
@@ -3466,43 +3550,45 @@ func (cl *Client) CommitOffsetsSync(
 	g.commitOffsetsSync(ctx, tc, onDone)
 }
 
-// waitJoinSyncMu is a rather insane way to try to grab a lock, but also return
+// waitLock is a rather insane way to try to grab a lock, but also return
 // early if we have to wait and the context is canceled.
-func (g *groupConsumer) waitJoinSyncMu(ctx context.Context) error {
-	if g.noCommitDuringJoinAndSync.TryRLock() {
-		g.cfg.logger.Log(LogLevelDebug, "grabbed join/sync mu on first try")
+func waitLock(ctx context.Context, tryLock func() bool, lock, unlock func()) error {
+	if tryLock() {
 		return nil
 	}
 
 	var (
-		blockJoinSyncCh = make(chan struct{})
-		mu              xsync.Mutex
-		returned        bool
-		maybeRUnlock    = func() {
+		locked      = make(chan struct{})
+		mu          xsync.Mutex
+		returned    bool
+		maybeUnlock = func() {
 			mu.Lock()
 			defer mu.Unlock()
 			if returned {
-				g.noCommitDuringJoinAndSync.RUnlock()
+				unlock()
 			}
 			returned = true
 		}
 	)
 
 	go func() {
-		g.noCommitDuringJoinAndSync.RLock()
-		close(blockJoinSyncCh)
-		maybeRUnlock()
+		lock()
+		close(locked)
+		maybeUnlock()
 	}()
 
 	select {
-	case <-blockJoinSyncCh:
-		g.cfg.logger.Log(LogLevelDebug, "grabbed join/sync mu after waiting")
+	case <-locked:
 		return nil
 	case <-ctx.Done():
-		g.cfg.logger.Log(LogLevelDebug, "not grabbing mu because context canceled")
-		maybeRUnlock()
+		maybeUnlock()
 		return ctx.Err()
 	}
+}
+
+func (g *groupConsumer) waitJoinSyncMu(ctx context.Context) error {
+	mu := &g.noCommitDuringJoinAndSync
+	return waitLock(ctx, mu.TryRLock, mu.RLock, mu.RUnlock)
 }
 
 func (g *groupConsumer) commitOffsetsSync(
@@ -3526,7 +3612,14 @@ func (g *groupConsumer) commitOffsetsSync(
 		return
 	}
 
-	g.syncCommitMu.Lock() // block all other concurrent commits until our OnDone is done.
+	// Block all other concurrent commits until our OnDone is done. If our
+	// context ends while we wait, we return without sending anything.
+	if err := waitLock(ctx, g.syncCommitMu.TryLock, g.syncCommitMu.Lock, g.syncCommitMu.Unlock); err != nil {
+		g.noCommitDuringJoinAndSync.RUnlock()
+		onDone(g.cl, kmsg.NewPtrOffsetCommitRequest(), kmsg.NewPtrOffsetCommitResponse(), err)
+		close(done)
+		return
+	}
 	unblockCommits := func(cl *Client, req *kmsg.OffsetCommitRequest, resp *kmsg.OffsetCommitResponse, err error) {
 		g.noCommitDuringJoinAndSync.RUnlock()
 		defer close(done)
@@ -3616,7 +3709,12 @@ func (cl *Client) CommitOffsets(
 		return
 	}
 
-	g.syncCommitMu.RLock() // block sync commit, but allow other concurrent Commit to cancel us
+	// Block sync commits, but allow other concurrent CommitOffsets.
+	if err := waitLock(ctx, g.syncCommitMu.TryRLock, g.syncCommitMu.RLock, g.syncCommitMu.RUnlock); err != nil {
+		g.noCommitDuringJoinAndSync.RUnlock()
+		onDone(g.cl, kmsg.NewPtrOffsetCommitRequest(), kmsg.NewPtrOffsetCommitResponse(), err)
+		return
+	}
 	unblockJoinSync := func(cl *Client, req *kmsg.OffsetCommitRequest, resp *kmsg.OffsetCommitResponse, err error) {
 		g.noCommitDuringJoinAndSync.RUnlock()
 		defer g.syncCommitMu.RUnlock()
@@ -3722,6 +3820,7 @@ func (g *groupConsumer) commit(
 	req.MemberID = memberID
 	req.InstanceID = g.cfg.instanceID
 	is848 := g.is848 // g.mu is held, per the function comment above
+	revokesAtBuild := g.revokes.Load()
 
 	// Build the request under g.mu: a purge, which also holds g.mu,
 	// removes the topic from tps, and a request built after it would
@@ -3774,43 +3873,29 @@ func (g *groupConsumer) commit(
 			case <-priorDone:
 			default:
 				g.cfg.logger.Log(LogLevelDebug, "waiting for prior commit to finish before issuing another", "group", g.cfg.group)
-				<-priorDone
+				select {
+				case <-priorDone:
+				case <-ctx.Done():
+					// Our context is done, so we fail this commit
+					// without issuing it. We still wait for the
+					// prior commit before returning: returning
+					// closes commitDone, which lets the next commit
+					// be issued.
+					req.Topics = append(req.Topics, refused...)
+					onDone(g.cl, req, nil, ctx.Err())
+					<-priorDone
+					return
+				}
 			}
 		}
 		g.cfg.logger.Log(LogLevelDebug, "issuing commit", "group", g.cfg.group, "uncommitted", uncommitted)
 
 		if fn, ok := ctx.Value(commitContextFn).(func(*kmsg.OffsetCommitRequest) error); ok {
 			if err := fn(req); err != nil {
+				req.Topics = append(req.Topics, refused...)
 				onDone(g.cl, req, nil, err)
 				return
 			}
-		}
-
-		// OffsetCommit v10 switched Topic to TopicID. If we have no
-		// TopicID for some topic (e.g. broker caps Metadata below v10,
-		// like Azure Event Hubs), v10+ would put a zero TopicID on the
-		// wire. Pin to v9 so the broker continues to match by name.
-		// See #1312. Held in a separate variable from commitCtx so
-		// the cancel/retry-sleep paths keep using the unwrapped ctx.
-		//
-		// This is computed after the PreCommitFnContext fn ran, since
-		// the fn may add topics with or without ids, and not
-		// recomputed inside the STALE_MEMBER_EPOCH retry loop below
-		// because that loop only DROPS partitions from req.Topics; it
-		// never re-adds topics whose TopicID state could change the
-		// pin. If a future change allows re-adding topics on retry,
-		// recompute the pin (and rebuild reqCtx) inside the loop so a
-		// topic-id-less topic never lands on a v10+ wire by accident.
-		reqCtx := commitCtx
-		var pinV9 bool
-		for _, t := range req.Topics {
-			if t.TopicID == noID {
-				pinV9 = true
-				break
-			}
-		}
-		if pinV9 {
-			reqCtx = context.WithValue(commitCtx, ctxPinReq, &pinReq{pinMax: true, max: 9})
 		}
 
 		var resp *kmsg.OffsetCommitResponse
@@ -3826,13 +3911,14 @@ func (g *groupConsumer) commit(
 		// the STALE.
 		//
 		// On gen change, filter req.Topics down to partitions we
-		// still own before retrying so we do not race the new owner's
-		// commits for revoked partitions. The filtered-out partitions
-		// get synthesized REBALANCE_IN_PROGRESS responses after the
-		// loop so the caller still sees a per-partition result for
-		// everything they asked us to commit. We restore the original
-		// req.Topics before invoking onDone so the callback sees the
-		// caller's full request.
+		// own before retrying: a caller can commit any partition, and
+		// we must not commit one we were not assigned under our new
+		// epoch. The filtered-out partitions get synthesized
+		// REBALANCE_IN_PROGRESS responses after the loop so the
+		// caller still sees a per-partition result for everything
+		// they asked us to commit. We restore the original req.Topics
+		// before invoking onDone so the callback sees the caller's
+		// full request.
 		origReqTopics := req.Topics
 		// dropped tracks (topic name, topic id) -> partitions that
 		// were filtered out of req.Topics during retries.
@@ -3850,7 +3936,7 @@ func (g *groupConsumer) commit(
 				break
 			}
 			start := time.Now()
-			resp, err = req.RequestWith(reqCtx, g.cl)
+			resp, err = req.RequestWith(commitCtx, g.cl)
 			if err != nil {
 				req.Topics = append(origReqTopics, refused...)
 				onDone(g.cl, req, nil, err)
@@ -3900,6 +3986,22 @@ func (g *groupConsumer) commit(
 				}
 				_, newGen := g.memberGen.load()
 				if newGen != req.Generation {
+					// If a partition left our assignment after we
+					// built this commit, the partition may have moved
+					// to another member and back to us. Its offset can
+					// then be from the earlier ownership, and resending
+					// the offset under our new epoch could rewind the
+					// other member's commit. We return
+					// STALE_MEMBER_EPOCH instead; Kafka 4.3+ also rejects
+					// such a commit at its original epoch (KIP-1251).
+					if g.revokes.Load() != revokesAtBuild {
+						g.cfg.logger.Log(LogLevelInfo, "offset commit received STALE_MEMBER_EPOCH after a partition left our assignment, not retrying",
+							"group", g.cfg.group,
+							"old_epoch", req.Generation,
+							"new_epoch", newGen,
+						)
+						break
+					}
 					owned := g.nowAssigned.read()
 					keptTopics := make([]kmsg.OffsetCommitRequestTopic, 0, len(req.Topics))
 					droppedParts := 0
@@ -3954,8 +4056,8 @@ func (g *groupConsumer) commit(
 				// v10+ responses carry only the TopicID (Topic is
 				// v0-v9 on the wire, so kept topics arrive with an
 				// empty name); v9 and below carry only the name (and
-				// pinV9 above guarantees an id-less topic never goes
-				// out v10+, so a zero d.id implies a v9 response).
+				// broker.byNameMax guarantees an id-less topic never
+				// goes out v10+, so a zero d.id implies a v9 response).
 				// Match whichever side the wire carried; requiring
 				// both duplicated the topic on v10 and the length
 				// mismatch then made updateCommitted skip the whole
@@ -4005,8 +4107,7 @@ func (g *groupConsumer) commit(
 		// while we keep consuming as a zombie, until the heartbeat
 		// loop sees the same error up to a full heartbeat interval
 		// later. Rejoin immediately instead; the join itself repairs
-		// the session (joinAndSync clears the member id and retries
-		// if the broker rejects the join with UnknownMemberID).
+		// the session (see handleJoinResp for UnknownMemberID).
 		//
 		// Classic protocol only: in 848 mode, a forced "rejoin" does
 		// not actually rejoin. The heartbeat loop treats the signal

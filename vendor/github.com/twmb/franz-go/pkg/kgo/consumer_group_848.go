@@ -339,7 +339,7 @@ outer:
 					"generation", gen,
 					"err", err,
 				)
-				g.abandonAssignment(fmt.Sprintf("abandoning assignment after %v", err))
+				g.abandonAssignment(err)
 				g.memberGen.store(newStringUUID(), 0)
 				continue outer
 
@@ -369,7 +369,7 @@ outer:
 					"generation", gen,
 					"err", err,
 				)
-				g.abandonAssignment(fmt.Sprintf("abandoning assignment after %v", err))
+				g.abandonAssignment(err)
 				continue outer
 			}
 
@@ -441,6 +441,7 @@ func (g *groupConsumer) leave848(ctx context.Context) {
 	req := kmsg.NewPtrConsumerGroupHeartbeatRequest()
 	req.Group = g.cfg.group
 	req.MemberID = memberID
+	req.InstanceID = g.cfg.instanceID // Kafka rejects a -2 leave without it
 	req.MemberEpoch = -1
 	if g.cfg.instanceID != nil {
 		req.MemberEpoch = -2

@@ -1092,7 +1092,7 @@ github.com/grpc-ecosystem/grpc-gateway/v2/utilities
 github.com/hashicorp/golang-lru/v2
 github.com/hashicorp/golang-lru/v2/internal
 github.com/hashicorp/golang-lru/v2/simplelru
-# github.com/klauspost/compress v1.20.3
+# github.com/klauspost/compress v1.20.5
 ## explicit; go 1.25
 github.com/klauspost/compress
 github.com/klauspost/compress/flate
@@ -1110,7 +1110,7 @@ github.com/klauspost/compress/zstd/internal/xxhash
 # github.com/montanaflynn/stats v0.14.0
 ## explicit; go 1.17
 github.com/montanaflynn/stats
-# github.com/pierrec/lz4/v4 v4.1.33
+# github.com/pierrec/lz4/v4 v4.1.34
 ## explicit; go 1.22
 github.com/pierrec/lz4/v4
 github.com/pierrec/lz4/v4/internal/lz4block
@@ -1150,8 +1150,9 @@ github.com/stretchr/testify/assert/yaml
 github.com/stretchr/testify/internal/difflib
 github.com/stretchr/testify/internal/spew
 github.com/stretchr/testify/require
-# github.com/twmb/franz-go v1.22.3
+# github.com/twmb/franz-go v1.22.5
 ## explicit; go 1.26.0
+github.com/twmb/franz-go/pkg/internal/decompress
 github.com/twmb/franz-go/pkg/kbin
 github.com/twmb/franz-go/pkg/kerr
 github.com/twmb/franz-go/pkg/kgo
@@ -1162,7 +1163,7 @@ github.com/twmb/franz-go/pkg/sasl
 # github.com/twmb/franz-go/pkg/kadm v1.19.0
 ## explicit; go 1.26.0
 github.com/twmb/franz-go/pkg/kadm
-# github.com/twmb/franz-go/pkg/kmsg v1.15.1
+# github.com/twmb/franz-go/pkg/kmsg v1.15.3
 ## explicit; go 1.26.0
 github.com/twmb/franz-go/pkg/kmsg
 github.com/twmb/franz-go/pkg/kmsg/internal/kbin
